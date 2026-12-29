@@ -14,8 +14,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
-      - name: Preparar la música
-        run: mkdir -p assets && cp menu.mp3 assets/
+      - name: Preparar los recursos
+        run: mkdir -p assets && cp z0.mp3 datos.bin assets/
       - name: Compilar
         run: gradle assembleDebug --stacktrace
       - uses: actions/upload-artifact@v4
