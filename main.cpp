@@ -1,4 +1,4 @@
-// El valle del Rey Hueco - etapa 4: atacar, saltar, rodar, parry y bloqueo del original
+// El valle del Rey Hueco - etapa 5: el valle, los portones y los primeros enemigos
 // datos.bin contiene geometria, texturas, luces y shaders sacados del juego en marcha.
 #include "raylib.h"
 #include "raymath.h"
@@ -25,6 +25,20 @@ typedef std::vector<float> Cuadro;                 // 11 articulaciones x (posic
 struct Golpe { float dur; std::vector<Cuadro> cuadros; };
 struct Imagen { float x, y, w, h; Texture2D t; };
 
+struct Zona {
+    std::vector<Grupo> grupos;
+    std::vector<Pared> paredes;
+    std::vector<Luz> luces;
+    std::vector<Halo> halos;
+    float e[46];
+};
+struct Enemigo {
+    Vector3 pos;
+    float hp, t, giro, golpe, muerte;
+    int estado;              // 0 persigue, 1 prepara, 2 aturdido, 3 cae
+    bool parado, critico;
+};
+
 static unsigned char Byte(float v) { return (unsigned char)(Clamp(v, 0, 1) * 255.0f + 0.5f); }
 
 static Mesh CrearMalla(Lector &l, int n) {
@@ -47,6 +61,33 @@ static Mesh CrearMalla(Lector &l, int n) {
         memcpy(m.tangents + k * 4, v + 12, 12);
         m.tangents[k * 4 + 3] = 1;
         memcpy(m.texcoords2 + k * 2, v + 15, 8);
+    }
+    UploadMesh(&m, false);
+    return m;
+}
+
+// formato compacto del valle: 32 bytes por vertice (40 en las hojas y el fuego)
+static Mesh CrearCompacta(Lector &l, int n, bool extra) {
+    Mesh m = {};
+    m.vertexCount = n;
+    m.triangleCount = n / 3;
+    m.vertices = (float *)MemAlloc(n * 3 * sizeof(float));
+    m.texcoords = (float *)MemAlloc(n * 2 * sizeof(float));
+    m.normals = (float *)MemAlloc(n * 3 * sizeof(float));
+    m.colors = (unsigned char *)MemAlloc(n * 4);
+    m.tangents = (float *)MemAlloc(n * 4 * sizeof(float));
+    m.texcoords2 = (float *)MemAlloc(n * 2 * sizeof(float));
+    for (int k = 0; k < n; k++) {
+        const unsigned char *p = l.p;
+        memcpy(m.vertices + k * 3, p, 12);
+        memcpy(m.texcoords + k * 2, p + 12, 8);
+        for (int c = 0; c < 3; c++) m.normals[k * 3 + c] = (signed char)p[20 + c] / 127.0f;
+        memcpy(m.colors + k * 4, p + 24, 4);
+        for (int c = 0; c < 3; c++) m.tangents[k * 4 + c] = p[28 + c] / 255.0f;
+        m.tangents[k * 4 + 3] = 1;
+        m.texcoords2[k * 2] = m.texcoords2[k * 2 + 1] = 0;
+        if (extra) memcpy(m.texcoords2 + k * 2, p + 32, 8);
+        l.p += extra ? 40 : 32;
     }
     UploadMesh(&m, false);
     return m;
@@ -152,38 +193,6 @@ int main() {
     Shader cielo = LoadShaderFromMemory(cieloVs.c_str(), cieloFs.c_str());
     Shader fuego = LoadShaderFromMemory(fuegoVs.c_str(), fuegoFs.c_str());
 
-    Vec(lit, "hemiSky", e + 8, SHADER_UNIFORM_VEC3);
-    Vec(lit, "hemiGround", e + 11, SHADER_UNIFORM_VEC3);
-    Vec(lit, "sunCol", e + 14, SHADER_UNIFORM_VEC3);
-    Vec(lit, "sunDir", e + 17, SHADER_UNIFORM_VEC3);
-    Vec(lit, "rimCol", e + 20, SHADER_UNIFORM_VEC3);
-    Vec(lit, "rimDir", e + 23, SHADER_UNIFORM_VEC3);
-    Vec(lit, "fogColor", e + 3, SHADER_UNIFORM_VEC3);
-    Vec(lit, "fogRange", e + 6, SHADER_UNIFORM_VEC2);
-    for (int k = 0; k < 2 && k < (int)luces.size(); k++) {
-        Vec(lit, TextFormat("lp%d", k), luces[k].v, SHADER_UNIFORM_VEC3);
-        Vec(lit, TextFormat("lc%d", k), luces[k].v + 3, SHADER_UNIFORM_VEC3);
-        Vec(lit, TextFormat("ld%d", k), luces[k].v + 6, SHADER_UNIFORM_VEC2);
-    }
-    Vec(cielo, "a", e + 35, SHADER_UNIFORM_VEC3);
-    Vec(cielo, "b", e + 38, SHADER_UNIFORM_VEC3);
-    Vec(cielo, "n", e + 41, SHADER_UNIFORM_VEC3);
-    Vec(cielo, "st", e + 44, SHADER_UNIFORM_FLOAT);
-    Vec(cielo, "w", e + 45, SHADER_UNIFORM_FLOAT);
-
-    std::vector<Material> mats;
-    for (size_t k = 0; k <= tex.size(); k++) {
-        Material m = LoadMaterialDefault();
-        m.shader = lit;
-        if (k < tex.size()) m.maps[MATERIAL_MAP_DIFFUSE].texture = tex[k];
-        mats.push_back(m);   // el ultimo queda blanco, para piezas sin textura
-    }
-    Material matCielo = LoadMaterialDefault();
-    matCielo.shader = cielo;
-    Material matFuego = LoadMaterialDefault();
-    matFuego.shader = fuego;
-    Mesh esfera = GenMeshSphere(400, 16, 24);
-
     Music musica = {};
     int tamMusica = 0;
     unsigned char *mp3 = LoadFileData("z0.mp3", &tamMusica);
@@ -220,7 +229,81 @@ int main() {
     Wave ondaRodar = LoadWaveFromMemory(".wav", wavRodar, tamRodar);
     Sound voltereta = LoadSoundFromWave(ondaRodar);
     UnloadWave(ondaRodar);
+
+    // ---- etapa 5: el valle y el esqueleto enemigo ----
+    Zona zonas[2];
+    int base = (int)tex.size();
+    for (int k = l.i(); k > 0; k--) {
+        int cerca = l.i(), repite = l.i(), n = 0;
+        const unsigned char *png = l.bytes(&n);
+        Image im = LoadImageFromMemory(".png", png, n);
+        Texture2D t = LoadTextureFromImage(im);
+        UnloadImage(im);
+        if (cerca) SetTextureFilter(t, TEXTURE_FILTER_POINT);
+        else {
+            GenTextureMipmaps(&t);
+            SetTextureFilter(t, TEXTURE_FILTER_TRILINEAR);
+        }
+        SetTextureWrap(t, repite ? TEXTURE_WRAP_REPEAT : TEXTURE_WRAP_CLAMP);
+        tex.push_back(t);
+    }
+    auto leerGrupos = [&](std::vector<Grupo> &v) {
+        for (int k = l.i(); k > 0; k--) {
+            Grupo g;
+            g.art = l.i(); g.tex = l.i(); g.tipo = l.i();
+            int n = l.i();
+            if (g.tex >= 0) g.tex += base;
+            g.malla = CrearCompacta(l, n, g.tipo >= 4);
+            v.push_back(g);
+        }
+    };
+    Zona &valle = zonas[1];
+    leerGrupos(valle.grupos);
+    valle.paredes.resize(l.i());
+    for (Pared &w : valle.paredes) l.f(&w.x, 6);
+    l.f(valle.e, 46);
+    valle.luces.resize(l.i());
+    for (Luz &u : valle.luces) l.f(u.v, 8);
+    valle.halos.resize(l.i());
+    for (Halo &h : valle.halos) { l.f(h.v, 11); if (h.v[9] >= 0) h.v[9] += base; }
+    float bordes[360];
+    l.f(bordes, 360);
+    std::vector<Grupo> mallasEnemigo;
+    leerGrupos(mallasEnemigo);
+    std::vector<Art> artsEnemigo(11);
+    for (Art &a : artsEnemigo) { a.padre = l.i(); l.f(a.pos, 3); l.f(a.rot, 3); }
+    float ene[8];   // vida, dano, velocidad, alcance, escala, golpe propio, bloqueo, armadura
+    l.f(ene, 8);
+    std::vector<Vector2> nidos(l.i());
+    for (Vector2 &n : nidos) l.f(&n.x, 2);
+    std::string hojaVs = l.texto(), hojaFs = l.texto();
     UnloadFileData(datos);   // ya se leyo todo
+    zonas[0].grupos = grupos;
+    zonas[0].paredes = paredes;
+    zonas[0].luces = luces;
+    zonas[0].halos = halos;
+    memcpy(zonas[0].e, e, sizeof(e));
+    Shader hoja = LoadShaderFromMemory(hojaVs.c_str(), hojaFs.c_str());
+    std::vector<Material> mats;
+    for (size_t k = 0; k <= tex.size(); k++) {
+        Material m = LoadMaterialDefault();
+        m.shader = lit;
+        if (k < tex.size()) m.maps[MATERIAL_MAP_DIFFUSE].texture = tex[k];
+        mats.push_back(m);   // el ultimo queda blanco, para piezas sin textura
+    }
+    std::vector<Material> matsHoja;
+    for (size_t k = 0; k < tex.size(); k++) {
+        Material m = LoadMaterialDefault();
+        m.shader = hoja;
+        m.maps[MATERIAL_MAP_DIFFUSE].texture = tex[k];
+        matsHoja.push_back(m);
+    }
+    Material matCielo = LoadMaterialDefault();
+    matCielo.shader = cielo;
+    Material matFuego = LoadMaterialDefault();
+    matFuego.shader = fuego;
+    Mesh esfera = GenMeshSphere(400, 16, 24);
+
     float rodar = 0, parry = 0, salto = 0, subida = 0, rdx = 0, rdz = 0;
     bool bloquea = false;
 
@@ -231,7 +314,48 @@ int main() {
     cam.fovy = 60;
     cam.projection = CAMERA_PERSPECTIVE;
 
+    int locUnlit = GetShaderLocation(lit, "unlit");
+    int zona = 0;
+    auto ponerZona = [&](int z) {
+        zona = z;
+        const float *v = zonas[z].e;
+        Vec(lit, "hemiSky", v + 8, SHADER_UNIFORM_VEC3);
+        Vec(lit, "hemiGround", v + 11, SHADER_UNIFORM_VEC3);
+        Vec(lit, "sunCol", v + 14, SHADER_UNIFORM_VEC3);
+        Vec(lit, "sunDir", v + 17, SHADER_UNIFORM_VEC3);
+        Vec(lit, "rimCol", v + 20, SHADER_UNIFORM_VEC3);
+        Vec(lit, "rimDir", v + 23, SHADER_UNIFORM_VEC3);
+        Vec(lit, "fogColor", v + 3, SHADER_UNIFORM_VEC3);
+        Vec(lit, "fogRange", v + 6, SHADER_UNIFORM_VEC2);
+        Vec(hoja, "fogColor", v + 3, SHADER_UNIFORM_VEC3);
+        Vec(hoja, "fogRange", v + 6, SHADER_UNIFORM_VEC2);
+        Vec(cielo, "a", v + 35, SHADER_UNIFORM_VEC3);
+        Vec(cielo, "b", v + 38, SHADER_UNIFORM_VEC3);
+        Vec(cielo, "n", v + 41, SHADER_UNIFORM_VEC3);
+        Vec(cielo, "st", v + 44, SHADER_UNIFORM_FLOAT);
+        Vec(cielo, "w", v + 45, SHADER_UNIFORM_FLOAT);
+    };
+    ponerZona(0);
+
+    std::vector<Enemigo> enemigos;
+    auto nacer = [&](Enemigo &en, Vector2 n) {
+        en = {{n.x, 0, n.y}, ene[0], 1, 0, 0, 0, 0, false, false};
+    };
+    auto poblar = [&]() {
+        enemigos.resize(nidos.size());
+        for (size_t k = 0; k < nidos.size(); k++) nacer(enemigos[k], nidos[k]);
+    };
+    poblar();
+    float invencible = 0, inicioParry = -9, aviso = 0;
+    bool pego = true;
+
     auto limitar = [&](float &x, float &z, float extra) {
+        if (zona == 1) {   // el borde de las montanas del valle
+            int i = (int)std::floor((std::atan2(z, x) + PI) * RAD2DEG + 0.5f) % 360;
+            float r = std::hypot(x, z), R = bordes[i] - 0.9f + extra;
+            if (r > R) { x *= R / r; z *= R / r; }
+            return;
+        }
         float dx = x - cemX, dz = z - cemZ, r = std::hypot(dx, dz), R = cemR + extra;
         if (r > R) { x = cemX + dx * R / r; z = cemZ + dz * R / r; }
     };
@@ -289,6 +413,7 @@ int main() {
             rdx = n > 0.1f ? fx / n : std::sin(cara);
             rdz = n > 0.1f ? fz / n : std::cos(cara);
             PlaySound(voltereta);
+            invencible = 0.35f;
         }
         if (pide[1] && salto <= 0 && rodar <= 0 && energia >= 10) {
             energia -= 10;
@@ -298,12 +423,20 @@ int main() {
         if (pide[3] && parry <= 0 && atk <= 0 && rodar <= 0 && energia >= 12) {
             energia -= 12;
             parry = movs[2].dur;
+            inicioParry = T + 0.1f;
         }
         if (parry > 0) bloquea = false;
         if (atacando && atk <= 0 && parry <= 0 && rodar <= 0 && energia >= 12) {
             energia -= 12;
             atk = golpe.dur;
             PlaySound(tajo);
+            pego = false;
+            if (zona == 1)   // se encara al enemigo cercano
+                for (const Enemigo &en : enemigos)
+                    if (en.estado != 3 && Vector3Distance(en.pos, pj) < 4) {
+                        cara = std::atan2(en.pos.x - pj.x, en.pos.z - pj.z);
+                        break;
+                    }
         }
         if (atk <= 0 && !bloquea) energia = fminf(100, energia + 28 * dt);
         if (salto > 0) {
@@ -319,7 +452,7 @@ int main() {
         float ml = std::hypot(mx, mz);
         if (ml > 1) { mx /= ml; mz /= ml; }
         bool anda = mx * mx + mz * mz > 0.01f;
-        for (const Pared &w : paredes) {
+        for (const Pared &w : zonas[zona].paredes) {
             if (w.alto <= salto + 0.2f) continue;   // saltando se pasa por encima
             float dx = pj.x - w.x, dz = pj.z - w.z;
             float ox = w.hw - fabsf(dx), oz = w.hd - fabsf(dz);
@@ -337,6 +470,93 @@ int main() {
             if (atk <= 0) cara = std::atan2(mx, mz);
             pj.x += mx / n * velocidad * dt;
             pj.z += mz / n * velocidad * dt;
+        }
+
+        // ---- portones entre el cementerio y el valle ----
+        if (zona == 0 && pj.x > cemX + 19 && fabsf(pj.z - cemZ) < 2.5f) {
+            ponerZona(1);
+            pj.x = -105; pj.z = 0;
+            yaw = cara = PI / 2;
+        } else if (zona == 1 && pj.x < -109 && fabsf(pj.z) < 2.5f) {
+            ponerZona(0);
+            pj.x = cemX + 16; pj.z = 0;
+            yaw = cara = -PI / 2;
+        }
+
+        // ---- enemigos: perseguir, preparar y golpear ----
+        invencible -= dt;
+        aviso -= dt;
+        bool golpeAhora = atk > 0 && !pego && 1 - atk / golpe.dur > 0.45f;
+        if (golpeAhora) pego = true;
+        bool muerto = false;
+        for (Enemigo &en : enemigos) {
+            if (zona != 1) break;
+            en.t -= dt;
+            en.golpe -= dt;
+            if (en.estado == 3) {
+                en.muerte -= dt;
+                if (en.muerte < 0) {   // reaparece en el nido mas lejano
+                    Vector2 lejos = nidos[0];
+                    for (const Vector2 &n : nidos)
+                        if (std::hypot(n.x - pj.x, n.y - pj.z) > std::hypot(lejos.x - pj.x, lejos.y - pj.z)) lejos = n;
+                    nacer(en, lejos);
+                }
+                continue;
+            }
+            float ex = pj.x - en.pos.x, ez = pj.z - en.pos.z, d = std::hypot(ex, ez);
+            float fx2 = std::sin(cara), fz2 = std::cos(cara);
+            float delante = d > 0.01f ? (-ex * fx2 - ez * fz2) / d : 1;
+            if (golpeAhora && d < 3.2f && delante > 0) {
+                float dano = ene[5] * (en.estado == 2 ? 2 : 1);
+                if (en.critico && en.estado == 2) { dano *= 3; en.critico = false; }
+                en.hp -= dano;
+                if (d > 0.01f) { en.pos.x -= ex / d * 0.4f; en.pos.z -= ez / d * 0.4f; }
+                en.t = fmaxf(0.35f, en.estado == 2 ? en.t : 0);
+                en.estado = 2;
+            }
+            if (en.hp <= 0) { en.estado = 3; en.muerte = 1.4f; continue; }
+            if (d > 35) continue;
+            if (en.estado == 2) {
+                if (en.t <= 0) { en.estado = 0; en.t = 1; en.parado = false; }
+                continue;
+            }
+            en.giro = std::atan2(ex, ez);
+            if (en.estado == 0) {
+                if (d > ene[3]) {
+                    en.pos.x += ex / d * ene[2] * dt;
+                    en.pos.z += ez / d * ene[2] * dt;
+                } else if (en.t <= 0) { en.estado = 1; en.t = 0.7f; }
+            } else if (en.t <= 0) {
+                en.estado = 0;
+                en.golpe = 0.3f;
+                en.t = 1.2f;
+                if (d < ene[3] + 0.6f && invencible <= 0) {
+                    bool deFrente = delante > 0.2f;
+                    if (deFrente && T >= inicioParry && T - inicioParry < 0.3f) {
+                        en.estado = 2; en.t = 2.4f;
+                        en.parado = en.critico = true;
+                    } else {
+                        float dano = ene[1] * (1 - ene[7]);
+                        if (deFrente && bloquea && energia > 0) {
+                            dano *= 1 - ene[6];
+                            energia = fmaxf(0, energia - 20);
+                        }
+                        vida -= dano;
+                        invencible = 0.5f;
+                        if (vida <= 0) muerto = true;
+                    }
+                }
+            }
+            if (en.pos.x < -106 && fabsf(en.pos.z) < 14) en.pos.x = -106;
+        }
+        if (muerto) {   // vuelve a su tumba con la vida llena
+            ponerZona(0);
+            pj = {e[26], 0, e[28]};
+            yaw = cara = e[29];
+            vida = energia = 100;
+            atk = rodar = parry = salto = subida = 0;
+            aviso = 3;
+            poblar();
         }
 
         // ---- animacion de caminar (funcion walk del original) ----
@@ -396,7 +616,7 @@ int main() {
         float camY = fmaxf(0.4f, y0 + sp * 3.4f);
         float camZ = pj.z + cx * 0.8f - cz * cp * 3.4f;
         float dX = camX - pj.x, dZ = camZ - pj.z, corte = 1;
-        for (const Pared &w : paredes) {
+        for (const Pared &w : zonas[zona].paredes) {
             if (w.bajo > 0.5f || fmaxf(w.hw, w.hd) < 0.9f) continue;
             float a = 0, b = 1;
             const float ejes[2][4] = {{pj.x, dX, w.x, w.hw - 0.1f}, {pj.z, dZ, w.z, w.hd - 0.1f}};
@@ -418,6 +638,26 @@ int main() {
         cam.position = {camX, camY, camZ};
         cam.target = {camX + cx * cp, camY - sp, camZ + cz * cp};
 
+        // las dos luces puntuales mas cercanas
+        {
+            int m1 = -1, m2 = -1;
+            float d1 = 1e9f, d2 = 1e9f;
+            const std::vector<Luz> &ls = zonas[zona].luces;
+            for (int k = 0; k < (int)ls.size(); k++) {
+                float d = std::hypot(ls[k].v[0] - pj.x, ls[k].v[2] - pj.z);
+                if (d < d1) { m2 = m1; d2 = d1; m1 = k; d1 = d; }
+                else if (d < d2) { m2 = k; d2 = d; }
+            }
+            const float nada[8] = {0, -100, 0, 0, 0, 0, 1, 1};
+            const float *a = m1 < 0 ? nada : ls[m1].v, *b = m2 < 0 ? nada : ls[m2].v;
+            Vec(lit, "lp0", a, SHADER_UNIFORM_VEC3);
+            Vec(lit, "lc0", a + 3, SHADER_UNIFORM_VEC3);
+            Vec(lit, "ld0", a + 6, SHADER_UNIFORM_VEC2);
+            Vec(lit, "lp1", b, SHADER_UNIFORM_VEC3);
+            Vec(lit, "lc1", b + 3, SHADER_UNIFORM_VEC3);
+            Vec(lit, "ld1", b + 6, SHADER_UNIFORM_VEC2);
+        }
+
         // ---- dibujo ----
         SetShaderValue(cielo, GetShaderLocation(cielo, "t"), &T, SHADER_UNIFORM_FLOAT);
         SetShaderValue(fuego, GetShaderLocation(fuego, "t"), &T, SHADER_UNIFORM_FLOAT);
@@ -431,22 +671,71 @@ int main() {
         rlEnableDepthMask();
         rlEnableBackfaceCulling();
 
-        auto dibujar = [&](int desde, int hasta) {
-            for (const Grupo &g : grupos) {
-                if (g.tipo < desde || g.tipo > hasta) continue;
-                float sinLuz = g.tipo == 0 ? 0.0f : 1.0f;
-                SetShaderValue(lit, GetShaderLocation(lit, "unlit"), &sinLuz, SHADER_UNIFORM_FLOAT);
-                const Material &m = g.tipo == 5 ? matFuego : mats[g.tex < 0 ? tex.size() : g.tex];
-                DrawMesh(g.malla, m, g.art < 0 ? MatrixIdentity() : mundo[g.art]);
+        auto una = [&](const Grupo &g, const Matrix &m) {
+            if (g.tipo == 4) {
+                rlDisableBackfaceCulling();
+                DrawMesh(g.malla, matsHoja[g.tex], m);
+                rlEnableBackfaceCulling();
+                return;
             }
+            float sinLuz = g.tipo == 0 ? 0.0f : 1.0f;
+            SetShaderValue(lit, locUnlit, &sinLuz, SHADER_UNIFORM_FLOAT);
+            DrawMesh(g.malla, g.tipo == 5 ? matFuego : mats[g.tex < 0 ? tex.size() : g.tex], m);
+        };
+        auto dibujar = [&](int desde, int hasta) {
+            for (const Grupo &g : zonas[zona].grupos) {
+                if (g.tipo < desde || g.tipo > hasta) continue;
+                bool delPersonaje = zona == 0 && g.art >= 0;
+                if (!delPersonaje) una(g, MatrixIdentity());
+            }
+            // el personaje viaja con los datos del cementerio
+            for (const Grupo &g : zonas[0].grupos)
+                if (g.art >= 0 && g.tipo >= desde && g.tipo <= hasta) una(g, mundo[g.art]);
         };
         dibujar(0, 1);          // solido
+        dibujar(4, 4);          // hojas
+
+        // ---- enemigos ----
+        for (size_t i = 0; zona == 1 && i < enemigos.size(); i++) {
+            const Enemigo &en = enemigos[i];
+            if (Vector3Distance(en.pos, pj) > 70) continue;
+            std::vector<Art> p = artsEnemigo;
+            bool cae = en.estado == 3;
+            bool va = en.estado == 0 && std::hypot(pj.x - en.pos.x, pj.z - en.pos.z) > ene[3] &&
+                      std::hypot(pj.x - en.pos.x, pj.z - en.pos.z) <= 35;
+            float a = va ? 0.6f : 0.0f, ph = T * 8 + i, w = std::sin(ph) * a;
+            float alto = 0.8f + fabsf(std::cos(ph)) * a * 0.09f - fabsf(w) * 0.02f;
+            p[1].rot[0] = w;
+            p[2].rot[0] = -w;
+            p[3].rot[0] = fmaxf(0, -std::cos(ph)) * a * 1.6f;
+            p[4].rot[0] = fmaxf(0, std::cos(ph)) * a * 1.6f;
+            p[0].pos[1] = p[5].pos[1] = alto;
+            float alza = en.estado == 1 ? fminf(1, 1 - en.t / 0.7f) : 0;
+            float tajada = en.golpe > 0 ? en.golpe / 0.3f : 0;
+            p[5].rot[0] = a * 0.2f - 0.35f * alza + 0.6f * tajada + (en.estado == 2 ? -0.45f : 0);
+            p[5].rot[1] = -0.6f * alza + 0.6f * tajada;
+            p[6].rot[0] = en.estado == 2 ? 0.4f : 0;
+            p[7].rot[0] = -2.6f * alza + 0.7f * tajada;
+            p[8].rot[0] = -0.35f - alza;
+            float tumbo = cae ? -fminf(1.5f, (1.4f - en.muerte) * 4) : 0;
+            float hunde = cae && en.muerte < 0.6f ? 0.6f - en.muerte : 0;
+            float vaiven = en.estado == 2 && en.parado ? std::sin(T * 9) * 0.16f : 0;
+            Matrix r = MatrixMultiply(MatrixScale(ene[4], ene[4], ene[4]), MatrixRotateZ(vaiven));
+            r = MatrixMultiply(r, MatrixRotateX(tumbo));
+            r = MatrixMultiply(r, MatrixRotateY(en.giro));
+            r = MatrixMultiply(r, MatrixTranslate(en.pos.x, -hunde, en.pos.z));
+            std::vector<Matrix> m(p.size());
+            for (size_t k = 0; k < p.size(); k++)
+                m[k] = MatrixMultiply(Local(p[k].pos, p[k].rot), p[k].padre < 0 ? r : m[p[k].padre]);
+            for (const Grupo &g : mallasEnemigo)
+                if (g.tipo <= 1) una(g, m[g.art]);
+        }
         rlDisableDepthMask();
         dibujar(2, 2);          // transparente
         BeginBlendMode(BLEND_ADDITIVE);
         dibujar(5, 5);          // llamas
         EndBlendMode();
-        for (const Halo &h : halos) {
+        for (const Halo &h : zonas[zona].halos) {
             const float *v = h.v;
             int t = (int)v[9];
             if (t < 0) continue;
@@ -459,6 +748,21 @@ int main() {
         rlDrawRenderBatchActive();
         rlEnableDepthMask();
         EndMode3D();
+        for (const Enemigo &en : enemigos) {
+            if (zona != 1) break;
+            if (en.estado == 3 || Vector3Distance(en.pos, pj) > 16) continue;
+            Vector3 alto = {en.pos.x, 2.3f * ene[4], en.pos.z};
+            Vector3 hacia = Vector3Subtract(alto, cam.position);
+            if (Vector3DotProduct(hacia, Vector3Subtract(cam.target, cam.position)) <= 0) continue;
+            Vector2 p = GetWorldToScreen(alto, cam);
+            int ancho = (int)(56 * u), grueso = (int)(5 * u);
+            DrawRectangle((int)p.x - ancho / 2, (int)p.y, ancho, grueso, BLACK);
+            DrawRectangle((int)p.x - ancho / 2, (int)p.y, (int)(ancho * fmaxf(0, en.hp / ene[0])), grueso, RED);
+        }
+        if (aviso > 0) {
+            int letra = (int)(30 * u);
+            DrawText("Has caido", (GetScreenWidth() - MeasureText("Has caido", letra)) / 2, (int)(120 * u), letra, RED);
+        }
         auto pegar = [&](const Imagen &im, float x, float y, float parte) {
             Rectangle de = {0, 0, im.t.width * parte, (float)im.t.height};
             Rectangle a = {x, y, im.w * u * parte, im.h * u};
