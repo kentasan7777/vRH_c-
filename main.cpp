@@ -1,4 +1,4 @@
-// El valle del Rey Hueco - etapa 3: atacar, vida y energia como en el original
+// El valle del Rey Hueco - etapa 4: atacar, saltar, rodar, parry y bloqueo del original
 // datos.bin contiene geometria, texturas, luces y shaders sacados del juego en marcha.
 #include "raylib.h"
 #include "raymath.h"
@@ -20,7 +20,7 @@ struct Art { int padre; float pos[3], rot[3]; };
 struct Pared { float x, z, hw, hd, bajo, alto; };
 struct Luz { float v[8]; };
 struct Halo { float v[11]; };
-struct Dedo { int id; int zona; Vector2 ini; };   // zona: 0 caminar, 1 mirar, 2 atacar
+struct Dedo { int id; int zona; Vector2 ini; };   // zona: 0 caminar, 1 mirar, 2+ botones (atacar, saltar, rodar, parry, bloquear)
 typedef std::vector<float> Cuadro;                 // 11 articulaciones x (posicion, giro)
 struct Golpe { float dur; std::vector<Cuadro> cuadros; };
 struct Imagen { float x, y, w, h; Texture2D t; };
@@ -147,7 +147,6 @@ int main() {
     UnloadWave(onda);
     cieloFs = "#version 100\nprecision highp float;\n" + cieloFs;
     fuegoFs = "#version 100\nprecision highp float;\n" + fuegoFs;
-    UnloadFileData(datos);
 
     Shader lit = LoadShaderFromMemory(litVs.c_str(), litFs.c_str());
     Shader cielo = LoadShaderFromMemory(cieloVs.c_str(), cieloFs.c_str());
@@ -198,6 +197,33 @@ int main() {
     float cemX = e[32], cemZ = e[33], cemR = e[34];
     float jx = 0, jy = 0, T = 0;
     std::vector<Dedo> dedos;
+    // ---- etapa 4: movimientos grabados del original (saltar, rodar, parry, bloquear) ----
+    Golpe movs[4];
+    for (Golpe &g : movs) {
+        l.f(&g.dur, 1);
+        g.cuadros.resize(l.i(), Cuadro(69));
+        for (Cuadro &c : g.cuadros) l.f(c.data(), 69);
+    }
+    Imagen botones[5];
+    botones[0] = ui[0];
+    for (int k = 1; k < 5; k++) {
+        l.f(&botones[k].x, 4);
+        int n = 0;
+        const unsigned char *png = l.bytes(&n);
+        Image img = LoadImageFromMemory(".png", png, n);
+        botones[k].t = LoadTextureFromImage(img);
+        UnloadImage(img);
+        SetTextureFilter(botones[k].t, TEXTURE_FILTER_BILINEAR);
+    }
+    int tamRodar = 0;
+    const unsigned char *wavRodar = l.bytes(&tamRodar);
+    Wave ondaRodar = LoadWaveFromMemory(".wav", wavRodar, tamRodar);
+    Sound voltereta = LoadSoundFromWave(ondaRodar);
+    UnloadWave(ondaRodar);
+    UnloadFileData(datos);   // ya se leyo todo
+    float rodar = 0, parry = 0, salto = 0, subida = 0, rdx = 0, rdz = 0;
+    bool bloquea = false;
+
     float vida = 100, energia = 100, atk = 0;
     const Golpe &golpe = golpes[0];   // el original solo llega a usar el primero
     Camera3D cam = {};
@@ -219,15 +245,22 @@ int main() {
         float u = GetScreenHeight() / 393.0f;
         std::vector<Dedo> ahora;
         jx = jy = 0;
-        bool atacando = false;
+        bool atacando = false, pide[5] = {false, false, false, false, false};
+        bloquea = false;
         float sw = (float)GetScreenWidth(), sh = (float)GetScreenHeight();
-        Vector2 boton = {sw - (800 - ui[0].x - ui[0].w / 2) * u, sh - (400 - ui[0].y - ui[0].h / 2) * u};
+        Vector2 centro[5];
+        for (int b = 0; b < 5; b++)
+            centro[b] = {sw - (800 - botones[b].x - botones[b].w / 2) * u,
+                         sh - (400 - botones[b].y - botones[b].h / 2) * u};
         for (int k = 0; k < GetTouchPointCount(); k++) {
             int id = GetTouchPointId(k);
             Vector2 p = GetTouchPosition(k);
-            int zona = std::hypot(p.x - boton.x, p.y - boton.y) < ui[0].w / 2 * u ? 2 : (p.x < sw / 2 ? 0 : 1);
+            int zona = p.x < sw / 2 ? 0 : 1;
+            for (int b = 0; b < 5; b++)
+                if (std::hypot(p.x - centro[b].x, p.y - centro[b].y) < botones[b].w / 2 * u) zona = 2 + b;
             Dedo d = {id, zona, p};
-            for (const Dedo &v : dedos) if (v.id == id) d = v;
+            bool nuevo = true;
+            for (const Dedo &v : dedos) if (v.id == id) { d = v; nuevo = false; }
             if (d.zona == 0) {
                 jx = (p.x - d.ini.x) / (45 * u);
                 jy = (p.y - d.ini.y) / (45 * u);
@@ -237,19 +270,48 @@ int main() {
                 yaw -= (p.x - d.ini.x) / u * 0.008f;
                 pitch = Clamp(pitch + (p.y - d.ini.y) / u * 0.006f, -0.5f, 1.2f);
                 d.ini = p;
-            } else atacando = true;
+            } else if (d.zona == 2) atacando = true;
+            else if (d.zona == 6) bloquea = true;
+            else if (nuevo) pide[d.zona - 2] = true;
             ahora.push_back(d);
         }
         dedos = ahora;
 
-        // ---- ataque: cuesta 12 de energia; manteniendo el boton se repite ----
+        // ---- acciones: mismos costes y tiempos que en el original ----
         atk -= dt;
-        if (atacando && atk <= 0 && energia >= 12) {
+        rodar -= dt;
+        parry -= dt;
+        float fx = -jy * std::sin(yaw) - jx * std::cos(yaw), fz = -jy * std::cos(yaw) + jx * std::sin(yaw);
+        if (pide[2] && rodar <= 0 && energia >= 25) {
+            energia -= 25;
+            rodar = movs[0].dur;
+            float n = std::hypot(fx, fz);
+            rdx = n > 0.1f ? fx / n : std::sin(cara);
+            rdz = n > 0.1f ? fz / n : std::cos(cara);
+            PlaySound(voltereta);
+        }
+        if (pide[1] && salto <= 0 && rodar <= 0 && energia >= 10) {
+            energia -= 10;
+            subida = 8;
+            salto = 0.01f;
+        }
+        if (pide[3] && parry <= 0 && atk <= 0 && rodar <= 0 && energia >= 12) {
+            energia -= 12;
+            parry = movs[2].dur;
+        }
+        if (parry > 0) bloquea = false;
+        if (atacando && atk <= 0 && parry <= 0 && rodar <= 0 && energia >= 12) {
             energia -= 12;
             atk = golpe.dur;
             PlaySound(tajo);
         }
-        if (atk <= 0) energia = fminf(100, energia + 28 * dt);
+        if (atk <= 0 && !bloquea) energia = fminf(100, energia + 28 * dt);
+        if (salto > 0) {
+            subida -= 18 * dt;
+            salto += subida * dt;
+            if (salto <= 0) salto = subida = 0;
+        }
+        pj.y = salto;
 
         // ---- movimiento y colisiones, igual que en el juego original ----
         float cx = std::sin(yaw), cz = std::cos(yaw);
@@ -258,7 +320,7 @@ int main() {
         if (ml > 1) { mx /= ml; mz /= ml; }
         bool anda = mx * mx + mz * mz > 0.01f;
         for (const Pared &w : paredes) {
-            if (w.alto <= 0.2f) continue;
+            if (w.alto <= salto + 0.2f) continue;   // saltando se pasa por encima
             float dx = pj.x - w.x, dz = pj.z - w.z;
             float ox = w.hw - fabsf(dx), oz = w.hd - fabsf(dz);
             if (ox > 0 && oz > 0) {
@@ -267,7 +329,10 @@ int main() {
             }
         }
         limitar(pj.x, pj.z, 0);
-        if (anda) {
+        if (rodar > 0) {
+            pj.x += rdx * 11 * dt;
+            pj.z += rdz * 11 * dt;
+        } else if (anda) {
             float n = std::hypot(mx, mz);
             if (atk <= 0) cara = std::atan2(mx, mz);
             pj.x += mx / n * velocidad * dt;
@@ -295,17 +360,30 @@ int main() {
             pose[6].rot[0] = 0;
             pose[6].rot[1] = std::sin(T * 0.8f) * 0.25f * (1 - a);
         }
-        if (atk > 0 && !golpe.cuadros.empty() && pose.size() == 11) {
-            int n = (int)golpe.cuadros.size();
-            int k = (int)((1 - atk / golpe.dur) * n);
-            const Cuadro &c = golpe.cuadros[k < 0 ? 0 : (k >= n ? n - 1 : k)];
+        const Golpe *accion = nullptr;
+        float resta = 0;
+        if (rodar > 0) { accion = &movs[0]; resta = rodar; }
+        else if (salto > 0) { accion = &movs[1]; resta = movs[1].dur * (subida + 8) / 16; }
+        else if (parry > 0) { accion = &movs[2]; resta = parry; }
+        else if (atk > 0) { accion = &golpe; resta = atk; }
+        else if (bloquea) { accion = &movs[3]; resta = movs[3].dur; }
+        float giroCuerpo = 0, altoCuerpo = 0.7f;
+        if (accion && !accion->cuadros.empty() && pose.size() == 11) {
+            int n = (int)accion->cuadros.size();
+            int k = (int)((1 - resta / accion->dur) * n);
+            const Cuadro &c = accion->cuadros[k < 0 ? 0 : (k >= n ? n - 1 : k)];
             for (int j = 0; j < 11; j++) {
-                if (anda && j >= 1 && j <= 4) continue;   // al caminar las piernas siguen andando
+                // al caminar las piernas siguen andando, salvo al rodar o saltar
+                if (anda && rodar <= 0 && salto <= 0 && j >= 1 && j <= 4) continue;
                 memcpy(pose[j].pos, &c[j * 6], 12);
                 memcpy(pose[j].rot, &c[j * 6 + 3], 12);
             }
+            if (c.size() == 69) { giroCuerpo = c[66]; altoCuerpo = c[67]; }
         }
-        Matrix raiz = MatrixMultiply(MatrixRotateY(cara), MatrixTranslate(pj.x, pj.y, pj.z));
+        // el cuerpo entero gira sobre su centro (voltereta)
+        Matrix cuerpo = MatrixMultiply(MatrixTranslate(0, -0.7f, 0), MatrixRotateX(giroCuerpo));
+        cuerpo = MatrixMultiply(cuerpo, MatrixTranslate(0, altoCuerpo, 0));
+        Matrix raiz = MatrixMultiply(cuerpo, MatrixMultiply(MatrixRotateY(cara), MatrixTranslate(pj.x, pj.y, pj.z)));
         std::vector<Matrix> mundo(pose.size());
         for (size_t k = 0; k < pose.size(); k++) {
             Matrix base = pose[k].padre < 0 ? raiz : mundo[pose[k].padre];
@@ -390,12 +468,14 @@ int main() {
         pegar(ui[2], ui[2].x * u, ui[2].y * u, vida / 100);
         pegar(ui[3], ui[3].x * u, ui[3].y * u, 1);
         pegar(ui[4], ui[4].x * u, ui[4].y * u, energia / 100);
-        pegar(ui[0], boton.x - ui[0].w * u / 2, boton.y - ui[0].h * u / 2, 1);
+        for (int b = 0; b < 5; b++)
+            pegar(botones[b], centro[b].x - botones[b].w * u / 2, centro[b].y - botones[b].h * u / 2, 1);
         DrawFPS(40, GetScreenHeight() - 40);
         EndDrawing();
     }
 
     UnloadSound(tajo);
+    UnloadSound(voltereta);
     if (mp3) {
         UnloadMusicStream(musica);
         UnloadFileData(mp3);
