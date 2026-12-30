@@ -1,4 +1,4 @@
-// El valle del Rey Hueco - etapa 2: el cementerio y el esqueleto del juego original
+// El valle del Rey Hueco - etapa 3: atacar, vida y energia como en el original
 // datos.bin contiene geometria, texturas, luces y shaders sacados del juego en marcha.
 #include "raylib.h"
 #include "raymath.h"
@@ -20,7 +20,10 @@ struct Art { int padre; float pos[3], rot[3]; };
 struct Pared { float x, z, hw, hd, bajo, alto; };
 struct Luz { float v[8]; };
 struct Halo { float v[11]; };
-struct Dedo { int id; bool izq; Vector2 ini; };
+struct Dedo { int id; int zona; Vector2 ini; };   // zona: 0 caminar, 1 mirar, 2 atacar
+typedef std::vector<float> Cuadro;                 // 11 articulaciones x (posicion, giro)
+struct Golpe { float dur; std::vector<Cuadro> cuadros; };
+struct Imagen { float x, y, w, h; Texture2D t; };
 
 static unsigned char Byte(float v) { return (unsigned char)(Clamp(v, 0, 1) * 255.0f + 0.5f); }
 
@@ -117,6 +120,31 @@ int main() {
     for (Halo &h : halos) l.f(h.v, 11);
     std::string cieloFs = l.texto(), fuegoFs = l.texto();
     std::string litVs = l.texto(), litFs = l.texto(), cieloVs = l.texto(), fuegoVs = l.texto();
+
+    // ---- etapa 3: golpe de espada, boton, barras y sonido ----
+    Cuadro reposo(66);
+    l.f(reposo.data(), 66);
+    Golpe golpes[3];
+    for (Golpe &g : golpes) {
+        l.f(&g.dur, 1);
+        g.cuadros.resize(l.i(), Cuadro(66));
+        for (Cuadro &c : g.cuadros) l.f(c.data(), 66);
+    }
+    Imagen ui[5];   // boton, vida vacia, vida llena, energia vacia, energia llena
+    for (Imagen &im : ui) {
+        l.f(&im.x, 4);
+        int n = 0;
+        const unsigned char *png = l.bytes(&n);
+        Image img = LoadImageFromMemory(".png", png, n);
+        im.t = LoadTextureFromImage(img);
+        UnloadImage(img);
+        SetTextureFilter(im.t, TEXTURE_FILTER_BILINEAR);
+    }
+    int tamWav = 0;
+    const unsigned char *wav = l.bytes(&tamWav);
+    Wave onda = LoadWaveFromMemory(".wav", wav, tamWav);
+    Sound tajo = LoadSoundFromWave(onda);
+    UnloadWave(onda);
     cieloFs = "#version 100\nprecision highp float;\n" + cieloFs;
     fuegoFs = "#version 100\nprecision highp float;\n" + fuegoFs;
     UnloadFileData(datos);
@@ -170,6 +198,8 @@ int main() {
     float cemX = e[32], cemZ = e[33], cemR = e[34];
     float jx = 0, jy = 0, T = 0;
     std::vector<Dedo> dedos;
+    float vida = 100, energia = 100, atk = 0;
+    const Golpe &golpe = golpes[0];   // el original solo llega a usar el primero
     Camera3D cam = {};
     cam.up = {0, 1, 0};
     cam.fovy = 60;
@@ -189,24 +219,37 @@ int main() {
         float u = GetScreenHeight() / 393.0f;
         std::vector<Dedo> ahora;
         jx = jy = 0;
+        bool atacando = false;
+        float sw = (float)GetScreenWidth(), sh = (float)GetScreenHeight();
+        Vector2 boton = {sw - (800 - ui[0].x - ui[0].w / 2) * u, sh - (400 - ui[0].y - ui[0].h / 2) * u};
         for (int k = 0; k < GetTouchPointCount(); k++) {
             int id = GetTouchPointId(k);
             Vector2 p = GetTouchPosition(k);
-            Dedo d = {id, p.x < GetScreenWidth() / 2.0f, p};
+            int zona = std::hypot(p.x - boton.x, p.y - boton.y) < ui[0].w / 2 * u ? 2 : (p.x < sw / 2 ? 0 : 1);
+            Dedo d = {id, zona, p};
             for (const Dedo &v : dedos) if (v.id == id) d = v;
-            if (d.izq) {
+            if (d.zona == 0) {
                 jx = (p.x - d.ini.x) / (45 * u);
                 jy = (p.y - d.ini.y) / (45 * u);
                 float largo = std::hypot(jx, jy);
                 if (largo > 1) { jx /= largo; jy /= largo; }
-            } else {
+            } else if (d.zona == 1) {
                 yaw -= (p.x - d.ini.x) / u * 0.008f;
                 pitch = Clamp(pitch + (p.y - d.ini.y) / u * 0.006f, -0.5f, 1.2f);
                 d.ini = p;
-            }
+            } else atacando = true;
             ahora.push_back(d);
         }
         dedos = ahora;
+
+        // ---- ataque: cuesta 12 de energia; manteniendo el boton se repite ----
+        atk -= dt;
+        if (atacando && atk <= 0 && energia >= 12) {
+            energia -= 12;
+            atk = golpe.dur;
+            PlaySound(tajo);
+        }
+        if (atk <= 0) energia = fminf(100, energia + 28 * dt);
 
         // ---- movimiento y colisiones, igual que en el juego original ----
         float cx = std::sin(yaw), cz = std::cos(yaw);
@@ -226,7 +269,7 @@ int main() {
         limitar(pj.x, pj.z, 0);
         if (anda) {
             float n = std::hypot(mx, mz);
-            cara = std::atan2(mx, mz);
+            if (atk <= 0) cara = std::atan2(mx, mz);
             pj.x += mx / n * velocidad * dt;
             pj.z += mz / n * velocidad * dt;
         }
@@ -251,6 +294,16 @@ int main() {
             pose[0].rot[2] = -std::cos(ph) * a * 0.055f;
             pose[6].rot[0] = 0;
             pose[6].rot[1] = std::sin(T * 0.8f) * 0.25f * (1 - a);
+        }
+        if (atk > 0 && !golpe.cuadros.empty() && pose.size() == 11) {
+            int n = (int)golpe.cuadros.size();
+            int k = (int)((1 - atk / golpe.dur) * n);
+            const Cuadro &c = golpe.cuadros[k < 0 ? 0 : (k >= n ? n - 1 : k)];
+            for (int j = 0; j < 11; j++) {
+                if (anda && j >= 1 && j <= 4) continue;   // al caminar las piernas siguen andando
+                memcpy(pose[j].pos, &c[j * 6], 12);
+                memcpy(pose[j].rot, &c[j * 6 + 3], 12);
+            }
         }
         Matrix raiz = MatrixMultiply(MatrixRotateY(cara), MatrixTranslate(pj.x, pj.y, pj.z));
         std::vector<Matrix> mundo(pose.size());
@@ -328,10 +381,21 @@ int main() {
         rlDrawRenderBatchActive();
         rlEnableDepthMask();
         EndMode3D();
+        auto pegar = [&](const Imagen &im, float x, float y, float parte) {
+            Rectangle de = {0, 0, im.t.width * parte, (float)im.t.height};
+            Rectangle a = {x, y, im.w * u * parte, im.h * u};
+            DrawTexturePro(im.t, de, a, {0, 0}, 0, WHITE);
+        };
+        pegar(ui[1], ui[1].x * u, ui[1].y * u, 1);
+        pegar(ui[2], ui[2].x * u, ui[2].y * u, vida / 100);
+        pegar(ui[3], ui[3].x * u, ui[3].y * u, 1);
+        pegar(ui[4], ui[4].x * u, ui[4].y * u, energia / 100);
+        pegar(ui[0], boton.x - ui[0].w * u / 2, boton.y - ui[0].h * u / 2, 1);
         DrawFPS(40, GetScreenHeight() - 40);
         EndDrawing();
     }
 
+    UnloadSound(tajo);
     if (mp3) {
         UnloadMusicStream(musica);
         UnloadFileData(mp3);
