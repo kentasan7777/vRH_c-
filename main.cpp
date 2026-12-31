@@ -1,4 +1,4 @@
-// El valle del Rey Hueco - etapa 8: menu completo, opciones, intro, muerte y GAME OVER
+// El valle del Rey Hueco - etapa 10: montanas completas, sin columna suelta, columna color hueso
 // datos.bin contiene geometria, texturas, luces y shaders sacados del juego en marcha.
 #include "raylib.h"
 #include "raymath.h"
@@ -46,6 +46,10 @@ struct Enemigo {
     bool parado, critico;
 };
 
+struct Partida {
+    int version = 1, zona = 0, nivel = 1, xp = 0, mov = 0, pendientes = 0, pociones = 3, bajas = 0;
+    float x = 0, z = 0, yaw = 0, vida = 100, vidaMax = 100, fuerza = 0;
+};
 struct Ajustes { int musica = 5, sonidos = 7, res = 3, fps = 1; };
 struct Pieza { Vector3 centro, p, v, w, a; Matrix base; };
 struct Polvo { Vector3 p, v; float t; Color c; };
@@ -308,7 +312,7 @@ int main() {
                 for (int v = 0; v < 3; v++)
                     for (int c = 0; c < 3; c++)
                         if (fabsf(q[v][c] - q[(v + 1) % 3][c]) > 0.75f || q[v][1] > 2) chico = false;
-                if (chico) continue;
+                if (chico || textura >= 0) continue;   // incluye el cilindro largo suelto
             }
             std::vector<unsigned char> &c = celdas[(int)std::floor((x + 160) / 32) * 100 + (int)std::floor((z + 160) / 32)];
             c.insert(c.end(), p, p + paso * 3);
@@ -524,7 +528,20 @@ int main() {
         SaveFileData("ajustes.bin", &aj, (int)sizeof(Ajustes));
     };
 
-    int capa = 0;          // 0 nada, 1 opciones, 2 graficos, 3 game over
+    int capa = 0;          // 0 nada, 1 opciones, 2 graficos, 3 game over, 4 subir de nivel
+    int nivel = 1, xp = 0, mov = 0, pendientes = 0;
+    float vidaMax = 100, fuerza = 0, guardado = 0;
+    Partida salvada;
+    bool hayPartida = false;
+    {
+        int n = 0;
+        unsigned char *d = LoadFileData("partida.bin", &n);
+        if (d && n == (int)sizeof(Partida)) {
+            memcpy(&salvada, d, sizeof(Partida));
+            hayPartida = salvada.version == 1;
+        }
+        if (d) UnloadFileData(d);
+    }
     int bajas = 0;
     float intro = 99;      // animacion de salir de la tumba (dura 3.4 s)
     float muerte = -1;     // el esqueleto desarmandose
@@ -564,6 +581,10 @@ int main() {
         pociones = 3;
         atk = rodar = parry = salto = subida = 0;
         bajas = 0;
+        nivel = 1;
+        xp = mov = pendientes = 0;
+        vidaMax = 100;
+        fuerza = 0;
         intro = 0;
         muerte = -1;
         sono = false;
@@ -571,6 +592,22 @@ int main() {
         poblar();
         StopMusicStream(musicaMenu);
         if (mp3) PlayMusicStream(musica);
+    };
+    auto continuar = [&]() {
+        const Partida &p = salvada;
+        empezar();
+        intro = 99;   // sin la animacion de la tumba
+        ponerZona(p.zona == 1 ? 1 : 0);
+        pj = {p.x, 0, p.z};
+        yaw = cara = p.yaw;
+        nivel = p.nivel; xp = p.xp; mov = p.mov; pendientes = p.pendientes;
+        pociones = p.pociones; bajas = p.bajas;
+        vidaMax = p.vidaMax; vida = p.vida; fuerza = p.fuerza;
+    };
+    auto guardarPartida = [&]() {
+        salvada = Partida{1, zona, nivel, xp, mov, pendientes, pociones, bajas, pj.x, pj.z, yaw, vida, vidaMax, fuerza};
+        hayPartida = SaveFileData("partida.bin", &salvada, (int)sizeof(Partida));
+        guardado = 2;
     };
     auto alMenu = [&]() {
         enMenu = true;
@@ -601,7 +638,7 @@ int main() {
         T += dt;
 
         float u = GetScreenHeight() / 393.0f;
-        if (capa == 1 || capa == 2) dt = 0;   // en pausa
+        if (capa == 1 || capa == 2 || capa == 4) dt = 0;   // en pausa
         if (enMenu) {   // el esqueleto espera en el camino
             pj = {0, 0, 0};
             cara = 0;
@@ -641,6 +678,7 @@ int main() {
                 if (std::hypot(p.x - centro[b].x, p.y - centro[b].y) < botones[b].w / 2 * u) zona = 2 + b;
             if (std::hypot(p.x - centroPocion.x, p.y - centroPocion.y) < 27 * u) zona = 7;
             if (p.x > sw - 108 * u && p.y < 46 * u) zona = 8;   // boton Opciones
+            else if (p.x > sw - 206 * u && p.x <= sw - 108 * u && p.y < 46 * u) zona = 9;   // Guardar
             Dedo d = {id, zona, p};
             bool nuevo = true;
             for (const Dedo &v : dedos) if (v.id == id) { d = v; nuevo = false; }
@@ -657,15 +695,16 @@ int main() {
             else if (d.zona == 6) bloquea = true;
             else if (d.zona == 7) beber = beber || nuevo;
             else if (d.zona == 8) { if (nuevo) { capa = 1; vale = false; } }
+            else if (d.zona == 9) { if (nuevo) guardarPartida(); }
             else if (nuevo) pide[d.zona - 2] = true;
             ahora.push_back(d);
         }
         dedos = ahora;
 
         // ---- pocion: cura 50, como en el original ----
-        if (beber && pociones > 0 && vida < 100) {
+        if (beber && pociones > 0 && vida < vidaMax) {
             pociones--;
-            vida = fminf(100, vida + 50);
+            vida = fminf(vidaMax, vida + 50);
         }
 
         // ---- acciones: mismos costes y tiempos que en el original ----
@@ -735,8 +774,8 @@ int main() {
         } else if (anda) {
             float n = std::hypot(mx, mz);
             if (atk <= 0) cara = std::atan2(mx, mz);
-            pj.x += mx / n * velocidad * dt;
-            pj.z += mz / n * velocidad * dt;
+            pj.x += mx / n * velocidad * (1 + mov * 0.06f) * dt;
+            pj.z += mz / n * velocidad * (1 + mov * 0.06f) * dt;
         }
 
         // ---- portones entre el cementerio y el valle ----
@@ -774,14 +813,28 @@ int main() {
             float fx2 = std::sin(cara), fz2 = std::cos(cara);
             float delante = d > 0.01f ? (-ex * fx2 - ez * fz2) / d : 1;
             if (golpeAhora && d < 3.2f && delante > 0) {
-                float dano = ene[5] * (en.estado == 2 ? 2 : 1);
+                float dano = (ene[5] + fuerza) * (en.estado == 2 ? 2 : 1);
                 if (en.critico && en.estado == 2) { dano *= 3; en.critico = false; }
                 en.hp -= dano;
                 if (d > 0.01f) { en.pos.x -= ex / d * 0.4f; en.pos.z -= ez / d * 0.4f; }
                 en.t = fmaxf(0.35f, en.estado == 2 ? en.t : 0);
                 en.estado = 2;
             }
-            if (en.hp <= 0) { en.estado = 3; en.muerte = 1.4f; bajas++; continue; }
+            if (en.hp <= 0) {
+                en.estado = 3; en.muerte = 1.4f;
+                bajas++;
+                // experiencia y niveles como en el original
+                xp += 40;
+                while (xp >= 30 + nivel * 30) {
+                    xp -= 30 + nivel * 30;
+                    nivel++;
+                    vidaMax += 8;
+                    vida = vidaMax;
+                    fuerza += 1;
+                    pendientes++;
+                }
+                continue;
+            }
             if (d > 35) continue;
             if (en.estado == 2) {
                 if (en.t <= 0) { en.estado = 0; en.t = 1; en.parado = false; }
@@ -1008,6 +1061,12 @@ int main() {
             camX = cam.position.x; camY = cam.position.y; camZ = cam.position.z;
         }
 
+        {
+            float niebla[2] = {enMenu ? 30.0f : zonas[zona].e[6], enMenu ? 220.0f : zonas[zona].e[7]};
+            VecL("fogRange", niebla, SHADER_UNIFORM_VEC2);
+            Vec(hoja, "fogRange", niebla, SHADER_UNIFORM_VEC2);
+        }
+
         // que celdas quedan delante de la camara y dentro de la niebla
         std::vector<std::pair<float, const Grupo *>> visibles;
         {
@@ -1021,7 +1080,13 @@ int main() {
                 if (g.radio <= 0) continue;
                 Vector3 d = Vector3Subtract({g.cx, g.cy, g.cz}, cam.position);
                 float hondo = Vector3DotProduct(d, f);
-                if (hondo < -g.radio || hondo - g.radio > zonas[zona].e[7]) continue;
+                // las montanas rodean el valle: nunca se recortan por distancia
+                bool montana = false;
+                if (zona == 1) {
+                    int i = (int)std::floor((std::atan2(g.cz, g.cx) + PI) * RAD2DEG + 0.5f) % 360;
+                    montana = std::hypot(g.cx, g.cz) + g.radio * 0.5f > bordes[i];
+                }
+                if (hondo < -g.radio || (!montana && hondo - g.radio > (enMenu ? 220.0f : zonas[zona].e[7]))) continue;
                 if (fabsf(Vector3DotProduct(d, r)) > hondo * th + g.radio * kh) continue;
                 if (fabsf(Vector3DotProduct(d, a)) > hondo * tv + g.radio * kv) continue;
                 visibles.push_back({hondo, &g});
@@ -1243,11 +1308,23 @@ int main() {
                 if (boton(W / 2 - 112, 192, 108, 38, "Sí", true, aj.fps == 1)) { aj.fps = 1; guardar(); }
                 if (boton(W / 2 + 4, 192, 108, 38, "No", true, aj.fps == 0)) { aj.fps = 0; guardar(); }
                 if (boton(x, 290, 300, 42, "Volver", true, false)) capa = 1;
+            } else if (capa == 4) {
+                DrawRectangle(0, 0, (int)sw, (int)sh, {6, 9, 20, 222});
+                texto(TextFormat("Nivel %d", nivel), W / 2, 70, 34, ORO);
+                texto("Elige una mejora.", W / 2, 112, 15, CREMA);
+                int elegida = 0;
+                if (boton(x, 140, 300, 44, "Fuerza: +5 de daño", true, false)) elegida = 1;
+                if (boton(x, 192, 300, 44, "Vitalidad: +25 de vida", true, false)) elegida = 2;
+                if (boton(x, 244, 300, 44, "Movimiento: +6%", true, false)) elegida = 3;
+                if (elegida == 1) fuerza += 5;
+                if (elegida == 2) { vidaMax += 25; vida = vidaMax; }
+                if (elegida == 3) mov++;
+                if (elegida) { pendientes--; capa = 0; toco = false; }
             } else if (capa == 3) {
                 DrawRectangle(0, 0, (int)sw, (int)sh, {24, 2, 4, 205});
                 texto("GAME OVER", W / 2, 110, 46, {210, 50, 45, 255});
                 texto("Jugador ha caído.", W / 2, 170, 16, CREMA);
-                texto(TextFormat("Nivel 1, enemigos derrotados: %d.", bajas), W / 2, 194, 16, CREMA);
+                texto(TextFormat("Nivel %d, enemigos derrotados: %d.", nivel, bajas), W / 2, 194, 16, CREMA);
                 if (boton(W / 2 - 150, 250, 300, 46, "Volver a levantarse", true, true)) { empezar(); toco = false; }
                 if (boton(W / 2 - 150, 304, 300, 40, "Menú principal", true, false)) alMenu();
             }
@@ -1259,7 +1336,9 @@ int main() {
             if (capa == 0) {
                 texto("El valle del Rey Hueco", m / 2, 24, 25, AMARILLO);
                 texto("Jugar", 34, 52, 16, AMARILLO);
-                boton(10, 64, m - 20, 38, "Continuar (sin partidas guardadas)", false, false);
+                bool seguir = boton(10, 64, m - 20, 38,
+                                    hayPartida ? TextFormat("Continuar (nivel %d)", salvada.nivel) : "Continuar (sin partidas guardadas)",
+                                    hayPartida, false);
                 bool nueva = boton(10, 106, m - 20, 38, "Nueva partida", true, true);
                 boton(10, 148, m - 20, 38, "Partida + (termina el juego)", false, false);
                 boton(10, 190, m - 20, 38, "Multijugador", false, false);
@@ -1268,6 +1347,7 @@ int main() {
                 boton(10, 296, m - 20, 38, "Mejoras (0 almas)", false, false);
                 if (boton(10, 338, m - 20, 38, "Opciones", true, false)) { capa = 1; toco = false; }
                 if (nueva) { empezar(); toco = false; }
+                if (seguir) { continuar(); toco = false; }
             }
             if (aj.fps) DrawFPS((int)sw - 120, GetScreenHeight() - 40);
             capas();
@@ -1297,7 +1377,7 @@ int main() {
             DrawTexturePro(im.t, de, a, {0, 0}, 0, WHITE);
         };
         pegar(ui[1], ui[1].x * u, ui[1].y * u, 1);
-        pegar(ui[2], ui[2].x * u, ui[2].y * u, vida / 100);
+        pegar(ui[2], ui[2].x * u, ui[2].y * u, vida / vidaMax);
         pegar(ui[3], ui[3].x * u, ui[3].y * u, 1);
         pegar(ui[4], ui[4].x * u, ui[4].y * u, energia / 100);
         for (int b = 0; b < 5; b++)
@@ -1310,6 +1390,36 @@ int main() {
             DrawTexturePro(t, de, a, {0, 0}, 0, WHITE);
         }
         boton(W - 100, 8, 90, 32, "Opciones", true, false);
+        boton(W - 198, 8, 90, 32, "Guardar", true, false);
+        {   // minimapa del original: 130 px, gira con la camara
+            Vector2 c = {75 * u, 117 * u};
+            float radio = 63.4f * u, esc = 130.0f / 160.0f, E = 80.0f / 60.0f;
+            float gc = -std::cos(yaw), gs = -std::sin(yaw);
+            DrawCircleV(c, radio, {7, 11, 28, 153});
+            DrawRing(c, radio - 2.4f * u, radio, 0, 360, 64, {200, 168, 106, 255});
+            for (const Enemigo &en : enemigos) {
+                if (zona != 1) break;
+                if (en.estado == 3 || en.hp <= 0) continue;
+                float dx = (en.pos.x - pj.x) * E, dz = (en.pos.z - pj.z) * E;
+                float a = dx * gc - dz * gs, b = dx * gs + dz * gc;
+                if (std::hypot(a, b) > 73) continue;
+                DrawCircleV({c.x + a * esc * u, c.y + b * esc * u}, 3.5f * esc * u, {255, 56, 48, 255});
+            }
+            float k = esc * u;
+            DrawTriangle({c.x, c.y - 9 * k}, {c.x - 6 * k, c.y + 7 * k}, {c.x + 6 * k, c.y + 7 * k}, WHITE);
+        }
+        {   // barra de experiencia con el nivel
+            float cx = W / 2 - 60, y = 378, ancho = 240;
+            float parte = Clamp(xp / (30.0f + nivel * 30), 0, 1);
+            DrawRectangleRounded({(cx - ancho / 2) * u, y * u, ancho * u, 6 * u}, 1, 6, {10, 12, 24, 200});
+            if (parte > 0) DrawRectangleRounded({(cx - ancho / 2) * u, y * u, ancho * parte * u, 6 * u}, 1, 6, ORO);
+            DrawCircleV({cx * u, (y + 1) * u}, 11 * u, {22, 29, 45, 255});
+            DrawRing({cx * u, (y + 1) * u}, 9.8f * u, 11 * u, 0, 360, 32, ORO);
+            texto(TextFormat("%d", nivel), cx, y + 1, 13, CREMA);
+        }
+        guardado -= GetFrameTime();
+        if (guardado > 0) texto("Partida guardada", W / 2, 60, 15, AMARILLO);
+        if (pendientes > 0 && capa == 0 && atk <= 0) { capa = 4; apretado = false; }
         if (aj.fps) DrawFPS(40, GetScreenHeight() - 40);
         capas();
         EndDrawing();
