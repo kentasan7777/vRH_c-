@@ -1,4 +1,4 @@
-// El valle del Rey Hueco - etapa 10: montanas completas, sin columna suelta, columna color hueso
+// El valle del Rey Hueco - etapa 14: mejoras con almas, vista en primera persona y estilo PS2 / PS1
 // datos.bin contiene geometria, texturas, luces y shaders sacados del juego en marcha.
 #include "raylib.h"
 #include "raymath.h"
@@ -44,13 +44,66 @@ struct Enemigo {
     float hp, t, giro, golpe, muerte;
     int estado;              // 0 persigue, 1 prepara, 2 aturdido, 3 cae
     bool parado, critico;
+    int clase;               // 0 esqueleto, 1 mago, 2 fatuo, 3 baba, 4 arana, 5 liche
+    Vector2 nido;
 };
+struct Especie {
+    std::vector<Grupo> mallas;
+    std::vector<Art> arts;
+    float vida, dano, vel, alcance, escala;
+    int huesos;
+};
+struct Nido { int clase; Vector2 p; };
+struct Disparo { Vector3 p, v; float t, dano; bool mio; };
 
 struct Partida {
     int version = 1, zona = 0, nivel = 1, xp = 0, mov = 0, pendientes = 0, pociones = 3, bajas = 0;
     float x = 0, z = 0, yaw = 0, vida = 100, vidaMax = 100, fuerza = 0;
+    int oro = 0, cofres = 0;   // cofres abiertos, un bit cada uno
+    int nbolsa = 0;
+    int bolsa[24] = {0};
+    int puesto[4] = {0, -1, -1, -1};   // arma, casco, pecho, escudo
 };
-struct Ajustes { int musica = 5, sonidos = 7, res = 3, fps = 1; };
+struct Botin { Vector3 pos; int objeto; };
+
+// los 14 objetos de la primera zona, en el orden en que vienen en datos.bin
+static const char *NOMBRE[14] = {"Espada oxidada", "Espada de hierro", "Daga oxidada", "Daga de hierro",
+    "Hacha oxidada", "Hacha de hierro", "Mazo oxidado", "Mazo de hierro", "Casco oxidado", "Casco de hierro",
+    "Pecho oxidado", "Pecho de hierro", "Escudo oxidado", "Escudo de hierro"};
+static int Hueco(int i) { return i < 8 ? 0 : (i - 8) / 2 + 1; }
+static int Arma(int i) { return i / 2; }   // 0 espada, 1 daga, 2 hacha, 3 mazo
+struct Ajustes { int musica = 5, sonidos = 7, res = 3, fps = 1, estilo = 2; };
+struct Almas { int almas = 0, nivel[5] = {0, 0, 0, 0, 0}; };   // mejoras permanentes
+
+// filtro "PS2" del original: color separado, brillo, tono, lineas y vineta
+static const char *FILTRO = R"(#version 100
+precision highp float;
+varying vec2 fragTexCoord;
+uniform sampler2D texture0;
+uniform vec2 r;
+uniform float estilo;
+void main() {
+    vec2 v = fragTexCoord, c = v - 0.5, p = 1.0 / r;
+    float d = dot(c, c);
+    if (estilo < 1.5) {   // PS1: pocos tonos de color
+        vec3 k = texture2D(texture0, v).rgb;
+        float t = mod(floor(gl_FragCoord.x) + floor(gl_FragCoord.y) * 2.0, 4.0) / 4.0;
+        gl_FragColor = vec4(floor(k * 31.0 + t) / 31.0, 1.0);
+        return;
+    }
+    vec2 o = vec2(0.0009, 0.0) + c * d * 0.008;
+    vec3 k = vec3(texture2D(texture0, v + o).r, texture2D(texture0, v).g, texture2D(texture0, v - o).b);
+    vec3 g = max(texture2D(texture0, v + vec2(p.x, 0.0) * 2.5).rgb - 0.55, 0.0)
+           + max(texture2D(texture0, v - vec2(p.x, 0.0) * 2.5).rgb - 0.55, 0.0)
+           + max(texture2D(texture0, v + vec2(0.0, p.y) * 2.5).rgb - 0.55, 0.0)
+           + max(texture2D(texture0, v - vec2(0.0, p.y) * 2.5).rgb - 0.55, 0.0);
+    k += g * 0.22;
+    float l = dot(k, vec3(0.3, 0.59, 0.11));
+    k *= mix(vec3(0.86, 0.9, 1.14), vec3(1.16, 1.07, 0.94), smoothstep(0.08, 0.6, l));
+    k = mix(k, k * k * (3.0 - 2.0 * k), 0.25) * 1.07;
+    k *= (0.93 + 0.07 * sin(v.y * r.y * 6.2832)) * (1.0 - d * 0.55);
+    gl_FragColor = vec4(k, 1.0);
+})";
 struct Pieza { Vector3 centro, p, v, w, a; Matrix base; };
 struct Polvo { Vector3 p, v; float t; Color c; };
 
@@ -393,6 +446,68 @@ int main() {
     Font letra = LoadFontFromMemory(".ttf", ttf, tamLetra, 64, puntos, 224);
     SetTextureFilter(letra.texture, TEXTURE_FILTER_BILINEAR);
     UnloadTexture(panel);   // el menu ahora se dibuja aqui
+
+    // ---- etapa 12: armas y armaduras ----
+    int baseObj = (int)tex.size();
+    for (int k = l.i(); k > 0; k--) {
+        int cerca = l.i(), repite = l.i(), n = 0;
+        const unsigned char *png = l.bytes(&n);
+        Image im = LoadImageFromMemory(".png", png, n);
+        Texture2D t = LoadTextureFromImage(im);
+        texOpaca.push_back(SinHuecos(im));
+        UnloadImage(im);
+        SetTextureFilter(t, cerca ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_BILINEAR);
+        SetTextureWrap(t, repite ? TEXTURE_WRAP_REPEAT : TEXTURE_WRAP_CLAMP);
+        tex.push_back(t);
+    }
+    std::vector<std::vector<Grupo>> objetos(l.i());
+    for (auto &v : objetos) {
+        for (int k = l.i(); k > 0; k--) {
+            Grupo g;
+            g.art = l.i(); g.tex = l.i(); g.tipo = l.i();
+            int n = l.i();
+            if (g.tex >= 0) g.tex += baseObj;
+            g.malla = CrearMalla(l, n);
+            v.push_back(g);
+        }
+    }
+    Golpe golpeArma[4];
+    golpeArma[0] = golpes[0];
+    for (int a = 1; a < 4; a++) {
+        l.f(&golpeArma[a].dur, 1);
+        golpeArma[a].cuadros.resize(l.i(), Cuadro(66));
+        for (Cuadro &c : golpeArma[a].cuadros) l.f(c.data(), 66);
+    }
+    // ---- etapa 13: las seis especies del valle ----
+    int baseEn = (int)tex.size();
+    for (int k = l.i(); k > 0; k--) {
+        int cerca = l.i(), repite = l.i(), n = 0;
+        const unsigned char *png = l.bytes(&n);
+        Image im = LoadImageFromMemory(".png", png, n);
+        Texture2D t = LoadTextureFromImage(im);
+        texOpaca.push_back(SinHuecos(im));
+        UnloadImage(im);
+        SetTextureFilter(t, cerca ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_BILINEAR);
+        SetTextureWrap(t, repite ? TEXTURE_WRAP_REPEAT : TEXTURE_WRAP_CLAMP);
+        tex.push_back(t);
+    }
+    std::vector<Especie> especies(l.i());
+    for (Especie &es : especies) {
+        for (int k = l.i(); k > 0; k--) {
+            Grupo g;
+            g.art = l.i(); g.tex = l.i(); g.tipo = l.i();
+            int n = l.i();
+            if (g.tex >= 0) g.tex += baseEn;
+            g.malla = CrearMalla(l, n);
+            es.mallas.push_back(g);
+        }
+        es.arts.resize(11);
+        for (Art &a : es.arts) { a.padre = l.i(); l.f(a.pos, 3); l.f(a.rot, 3); }
+        l.f(&es.vida, 5);
+        es.huesos = l.i();
+    }
+    std::vector<Nido> cuevas(l.i());
+    for (Nido &n : cuevas) { n.clase = l.i(); l.f(&n.p.x, 2); }
     UnloadFileData(datos);   // ya se leyo todo
     int pociones = 3;
 
@@ -442,7 +557,7 @@ int main() {
     bool bloquea = false;
 
     float vida = 100, energia = 100, atk = 0;
-    const Golpe &golpe = golpes[0];   // el original solo llega a usar el primero
+    Golpe golpe = golpes[0];   // cambia con el arma que se lleve puesta
     Camera3D cam = {};
     cam.up = {0, 1, 0};
     cam.fovy = 60;
@@ -477,12 +592,14 @@ int main() {
     ponerZona(0);
 
     std::vector<Enemigo> enemigos;
-    auto nacer = [&](Enemigo &en, Vector2 n) {
-        en = {{n.x, 0, n.y}, ene[0], 1, 0, 0, 0, 0, false, false};
+    std::vector<Disparo> disparos;
+    auto nacer = [&](Enemigo &en, const Nido &n) {
+        en = {{n.p.x, 0, n.p.y}, especies[n.clase].vida, 1, 0, 0, 0, 0, false, false, n.clase, n.p};
     };
     auto poblar = [&]() {
-        enemigos.resize(nidos.size());
-        for (size_t k = 0; k < nidos.size(); k++) nacer(enemigos[k], nidos[k]);
+        disparos.clear();
+        enemigos.resize(cuevas.size());
+        for (size_t k = 0; k < cuevas.size(); k++) nacer(enemigos[k], cuevas[k]);
     };
     poblar();
     float invencible = 0, inicioParry = -9, aviso = 0;
@@ -502,14 +619,25 @@ int main() {
     {
         int n = 0;
         unsigned char *d = LoadFileData("ajustes.bin", &n);
-        if (d && n == (int)sizeof(Ajustes)) memcpy(&aj, d, sizeof(Ajustes));
+        if (d && n >= (int)sizeof(Ajustes) - 4 && n <= (int)sizeof(Ajustes)) memcpy(&aj, d, n);
         if (d) UnloadFileData(d);
     }
+    Shader filtro = LoadShaderFromMemory(0, FILTRO);
+    Almas al;
+    {
+        int n = 0;
+        unsigned char *d = LoadFileData("almas.bin", &n);
+        if (d && n == (int)sizeof(Almas)) memcpy(&al, d, sizeof(Almas));
+        if (d) UnloadFileData(d);
+    }
+    auto guardarAlmas = [&]() { SaveFileData("almas.bin", &al, (int)sizeof(Almas)); };
+    bool primera = false;   // vista en primera persona
     auto aplicar = [&]() {
         SetMusicVolume(musicaMenu, aj.musica * 0.05f);   // mismas ganancias que el original
         if (mp3) SetMusicVolume(musica, aj.musica * 0.05f);
         for (Sound *x : {&tajo, &voltereta, &golpeSuelo}) SetSoundVolume(*x, aj.sonidos * 0.07f);
         int lineas = aj.res == 1 ? 1080 : aj.res == 2 ? 900 : aj.res == 5 ? 480 : 720;
+        if (aj.estilo == 1) lineas = 360;
         int alto = sh0 < lineas ? sh0 : lineas;
         if (alto != altoRT) {
             altoRT = alto;
@@ -521,6 +649,7 @@ int main() {
             SetTextureFilter(lienzo.texture, TEXTURE_FILTER_BILINEAR);
             SetTextureFilter(lienzoMenu.texture, TEXTURE_FILTER_BILINEAR);
         }
+        SetTextureFilter(lienzo.texture, aj.estilo == 1 ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_BILINEAR);
     };
     aplicar();
     auto guardar = [&]() {
@@ -530,14 +659,23 @@ int main() {
 
     int capa = 0;          // 0 nada, 1 opciones, 2 graficos, 3 game over, 4 subir de nivel
     int nivel = 1, xp = 0, mov = 0, pendientes = 0;
+    int oro = 0, cofres = 0, frase = 0, elegido = -1;
+    std::vector<int> mochila;
+    int puesto[4] = {0, -1, -1, -1};
+    std::vector<Botin> suelo;
+    const float DANO[4] = {1.0f, 0.75f, 1.3f, 1.7f};   // espada, daga, hacha, mazo
+    const float NIEGA[2] = {0.35f, 0.47f};
+    float letras = 0, cartel = 0;
+    const char *aviso2 = "";
     float vidaMax = 100, fuerza = 0, guardado = 0;
     Partida salvada;
     bool hayPartida = false;
     {
         int n = 0;
         unsigned char *d = LoadFileData("partida.bin", &n);
-        if (d && n == (int)sizeof(Partida)) {
-            memcpy(&salvada, d, sizeof(Partida));
+        // tambien valen las partidas de etapas anteriores, que eran mas cortas
+        if (d && n >= (int)sizeof(Partida) - (8 + 29 * 4) && n <= (int)sizeof(Partida)) {
+            memcpy(&salvada, d, n);
             hayPartida = salvada.version == 1;
         }
         if (d) UnloadFileData(d);
@@ -583,8 +721,16 @@ int main() {
         bajas = 0;
         nivel = 1;
         xp = mov = pendientes = 0;
-        vidaMax = 100;
-        fuerza = 0;
+        oro = cofres = 0;
+        mochila.clear();
+        suelo.clear();
+        puesto[0] = 0;
+        puesto[1] = puesto[2] = puesto[3] = -1;
+        golpe = golpeArma[0];
+        vidaMax = 100 + 15 * al.nivel[0];
+        vida = vidaMax;
+        fuerza = 4.0f * al.nivel[1];
+        pociones = 3 + al.nivel[3];
         intro = 0;
         muerte = -1;
         sono = false;
@@ -603,9 +749,18 @@ int main() {
         nivel = p.nivel; xp = p.xp; mov = p.mov; pendientes = p.pendientes;
         pociones = p.pociones; bajas = p.bajas;
         vidaMax = p.vidaMax; vida = p.vida; fuerza = p.fuerza;
+        oro = p.oro; cofres = p.cofres;
+        for (int k = 0; k < p.nbolsa && k < 24; k++)
+            if (p.bolsa[k] >= 0 && p.bolsa[k] < 14) mochila.push_back(p.bolsa[k]);
+        for (int k = 0; k < 4; k++) puesto[k] = p.puesto[k] < 14 ? p.puesto[k] : -1;
+        if (puesto[0] < 0) puesto[0] = 0;
+        golpe = golpeArma[Arma(puesto[0])];
     };
     auto guardarPartida = [&]() {
-        salvada = Partida{1, zona, nivel, xp, mov, pendientes, pociones, bajas, pj.x, pj.z, yaw, vida, vidaMax, fuerza};
+        salvada = Partida{1, zona, nivel, xp, mov, pendientes, pociones, bajas, pj.x, pj.z, yaw, vida, vidaMax, fuerza, oro, cofres};
+        salvada.nbolsa = (int)mochila.size();
+        for (int k = 0; k < salvada.nbolsa && k < 24; k++) salvada.bolsa[k] = mochila[k];
+        for (int k = 0; k < 4; k++) salvada.puesto[k] = puesto[k];
         hayPartida = SaveFileData("partida.bin", &salvada, (int)sizeof(Partida));
         guardado = 2;
     };
@@ -638,7 +793,7 @@ int main() {
         T += dt;
 
         float u = GetScreenHeight() / 393.0f;
-        if (capa == 1 || capa == 2 || capa == 4) dt = 0;   // en pausa
+        if (capa == 1 || capa == 2 || capa == 4 || capa == 5 || capa == 6) dt = 0;   // en pausa
         if (enMenu) {   // el esqueleto espera en el camino
             pj = {0, 0, 0};
             cara = 0;
@@ -679,6 +834,10 @@ int main() {
             if (std::hypot(p.x - centroPocion.x, p.y - centroPocion.y) < 27 * u) zona = 7;
             if (p.x > sw - 108 * u && p.y < 46 * u) zona = 8;   // boton Opciones
             else if (p.x > sw - 206 * u && p.x <= sw - 108 * u && p.y < 46 * u) zona = 9;   // Guardar
+            if (p.x > sw - 304 * u && p.x <= sw - 206 * u && p.y < 46 * u) zona = 11;   // Mochila
+            if (p.x > sw - 402 * u && p.x <= sw - 304 * u && p.y < 46 * u) zona = 12;   // Vista
+            bool juntoAlGato = zona != 8 && std::hypot(pj.x + 9.6f, pj.z + 3.7f) < 3.5f && std::hypot(pj.x, pj.z) < 20;
+            if (juntoAlGato && fabsf(p.x - sw / 2) < 105 * u && p.y > 300 * u && p.y < 346 * u) zona = 10;
             Dedo d = {id, zona, p};
             bool nuevo = true;
             for (const Dedo &v : dedos) if (v.id == id) { d = v; nuevo = false; }
@@ -696,6 +855,9 @@ int main() {
             else if (d.zona == 7) beber = beber || nuevo;
             else if (d.zona == 8) { if (nuevo) { capa = 1; vale = false; } }
             else if (d.zona == 9) { if (nuevo) guardarPartida(); }
+            else if (d.zona == 12) { if (nuevo) primera = !primera; }
+            else if (d.zona == 11) { if (nuevo) { capa = 6; vale = false; elegido = -1; } }
+            else if (d.zona == 10) { if (nuevo) { capa = 5; vale = false; frase = GetRandomValue(0, 7); letras = 0; } }
             else if (nuevo) pide[d.zona - 2] = true;
             ahora.push_back(d);
         }
@@ -744,7 +906,7 @@ int main() {
                         break;
                     }
         }
-        if (atk <= 0 && !bloquea) energia = fminf(100, energia + 28 * dt);
+        if (atk <= 0 && !bloquea) energia = fminf(100, energia + (28 + 5 * al.nivel[2]) * dt);
         if (salto > 0) {
             subida -= 18 * dt;
             salto += subida * dt;
@@ -789,31 +951,74 @@ int main() {
             yaw = cara = -PI / 2;
         }
 
+        // ---- cofres: se abren al acercarse y dan 25 de oro ----
+        {
+            const Vector2 sitios[6] = {{-55, -47}, {55, -72}, {-70, 48}, {65, 53}, {10, 83}, {-400, -7}};
+            for (int k = 0; k < 6 && !enMenu && !enCine && capa == 0; k++) {
+                if ((cofres >> k) & 1) continue;
+                if (std::hypot(pj.x - sitios[k].x, pj.z - sitios[k].y) >= 1.8f) continue;
+                if (k == 3) { aviso2 = "Este cofre necesita una llave"; cartel = 1; continue; }
+                cofres |= 1 << k;
+                oro += 25;
+                aviso2 = "Cofre: +25 de oro";
+                {
+                    bool esArma = GetRandomValue(0, 1) == 0;
+                    int tipo = esArma ? GetRandomValue(0, 3) * 2 : 8 + GetRandomValue(0, 2) * 2;
+                    Vector3 donde_ = {sitios[k].x, 0, sitios[k].y + 2};
+                    suelo.push_back({donde_, tipo + 1});
+                }
+                cartel = 2.5f;
+                soltar({sitios[k].x, 0.8f, sitios[k].y}, 30, 255, 205, 70, 2.0f);
+                PlaySound(golpeSuelo);
+            }
+        }
+
+        // ---- recoger lo que hay en el suelo ----
+        for (size_t k = 0; k < suelo.size() && !enMenu && !enCine && capa == 0;) {
+            const Botin &b = suelo[k];
+            bool enEstaZona = (b.pos.x < -300) == (zona == 0);
+            if (enEstaZona && std::hypot(pj.x - b.pos.x, pj.z - b.pos.z) < 1.4f && mochila.size() < 24) {
+                mochila.push_back(b.objeto);
+                aviso2 = NOMBRE[b.objeto];
+                cartel = 2.5f;
+                suelo.erase(suelo.begin() + k);
+            } else k++;
+        }
+
         // ---- enemigos: perseguir, preparar y golpear ----
         invencible -= dt;
         aviso -= dt;
         bool golpeAhora = atk > 0 && !pego && 1 - atk / golpe.dur > 0.45f;
         if (golpeAhora) pego = true;
         bool muerto = false;
+        auto herir = [&](float bruto, bool deFrente) {
+            int defensa = (puesto[1] >= 0 ? puesto[1] % 2 + 1 : 0) + (puesto[2] >= 0 ? puesto[2] % 2 + 1 : 0);
+            float dano = bruto * (1 - fminf(0.7f, defensa * 0.04f));
+            if (deFrente && bloquea && energia > 0) {
+                dano *= 1 - (puesto[3] >= 0 ? NIEGA[puesto[3] % 2] : 0.25f);
+                energia = fmaxf(0, energia - 20);
+            }
+            vida -= dano;
+            invencible = 0.5f;
+        };
         for (Enemigo &en : enemigos) {
             if (zona != 1 || enMenu || capa != 0 || enCine) break;
             en.t -= dt;
             en.golpe -= dt;
             if (en.estado == 3) {
                 en.muerte -= dt;
-                if (en.muerte < 0) {   // reaparece en el nido mas lejano
-                    Vector2 lejos = nidos[0];
-                    for (const Vector2 &n : nidos)
-                        if (std::hypot(n.x - pj.x, n.y - pj.z) > std::hypot(lejos.x - pj.x, lejos.y - pj.z)) lejos = n;
-                    nacer(en, lejos);
-                }
+                // reaparece en su sitio cuando el jugador esta lejos; el liche no vuelve
+                if (en.muerte < 0 && en.clase != 5 && std::hypot(en.nido.x - pj.x, en.nido.y - pj.z) > 30)
+                    nacer(en, Nido{en.clase, en.nido});
                 continue;
             }
+            const Especie &es = especies[en.clase];
+            bool dispara = es.alcance > 10;
             float ex = pj.x - en.pos.x, ez = pj.z - en.pos.z, d = std::hypot(ex, ez);
             float fx2 = std::sin(cara), fz2 = std::cos(cara);
             float delante = d > 0.01f ? (-ex * fx2 - ez * fz2) / d : 1;
             if (golpeAhora && d < 3.2f && delante > 0) {
-                float dano = (ene[5] + fuerza) * (en.estado == 2 ? 2 : 1);
+                float dano = (14 + (puesto[0] % 2 + 1) * 7 + fuerza) * DANO[Arma(puesto[0])] * (en.estado == 2 ? 2 : 1);
                 if (en.critico && en.estado == 2) { dano *= 3; en.critico = false; }
                 en.hp -= dano;
                 if (d > 0.01f) { en.pos.x -= ex / d * 0.4f; en.pos.z -= ez / d * 0.4f; }
@@ -823,8 +1028,19 @@ int main() {
             if (en.hp <= 0) {
                 en.estado = 3; en.muerte = 1.4f;
                 bajas++;
+                oro += 8;
+                int premio = en.clase == 5 ? 80 : es.vida >= 140 ? 40 : es.vida >= 60 ? 20 : 10;
+                int suerte = (premio == 80 ? 100 : premio == 40 ? 75 : premio == 20 ? 40 : 20) + 5 * al.nivel[4];
+                al.almas += premio == 80 ? 30 : 2;
+                guardarAlmas();
+                if (en.clase == 5) oro += 50;
+                if (GetRandomValue(1, 100) <= suerte) {   // probabilidades del original
+                    bool esArma = GetRandomValue(0, 1) == 0;
+                    int tipo = esArma ? GetRandomValue(0, 3) * 2 : 8 + GetRandomValue(0, 2) * 2;
+                    suelo.push_back({en.pos, tipo + GetRandomValue(0, 1)});
+                }
                 // experiencia y niveles como en el original
-                xp += 40;
+                xp += premio;
                 while (xp >= 30 + nivel * 30) {
                     xp -= 30 + nivel * 30;
                     nivel++;
@@ -842,33 +1058,63 @@ int main() {
             }
             en.giro = std::atan2(ex, ez);
             if (en.estado == 0) {
-                if (d > ene[3]) {
-                    en.pos.x += ex / d * ene[2] * dt;
-                    en.pos.z += ez / d * ene[2] * dt;
+                if (d > es.alcance) {
+                    en.pos.x += ex / d * es.vel * dt;
+                    en.pos.z += ez / d * es.vel * dt;
                 } else if (en.t <= 0) { en.estado = 1; en.t = 0.7f; }
             } else if (en.t <= 0) {
                 en.estado = 0;
                 en.golpe = 0.3f;
-                en.t = 1.2f;
-                if (d < ene[3] + 0.6f && invencible <= 0) {
+                en.t = dispara ? 2.2f : 1.2f;
+                if (dispara) {   // orbe morado hacia el jugador
+                    Vector3 desde = {en.pos.x, 1.3f, en.pos.z};
+                    float n = d > 0.01f ? d : 1;
+                    disparos.push_back({desde, {ex / n * 16, 0, ez / n * 16}, 2, es.dano, false});
+                } else if (d < es.alcance + 0.6f && invencible <= 0) {
                     bool deFrente = delante > 0.2f;
                     if (deFrente && T >= inicioParry && T - inicioParry < 0.3f) {
                         en.estado = 2; en.t = 2.4f;
                         en.parado = en.critico = true;
                     } else {
-                        float dano = ene[1] * (1 - ene[7]);
-                        if (deFrente && bloquea && energia > 0) {
-                            dano *= 1 - ene[6];
-                            energia = fmaxf(0, energia - 20);
-                        }
-                        vida -= dano;
-                        invencible = 0.5f;
+                        herir(es.dano, deFrente);
                         if (vida <= 0) muerto = true;
                     }
                 }
             }
             if (en.pos.x < -106 && fabsf(en.pos.z) < 14) en.pos.x = -106;
         }
+        // ---- orbes: un parry a tiempo los devuelve ----
+        for (size_t k = 0; zona == 1 && !enMenu && capa == 0 && !enCine && k < disparos.size();) {
+            Disparo &q = disparos[k];
+            q.t -= dt;
+            q.p = Vector3Add(q.p, Vector3Scale(q.v, dt));
+            bool fuera = q.t <= 0;
+            if (!q.mio) {
+                if (std::hypot(q.p.x - pj.x, q.p.z - pj.z) < 0.7f && pj.y < 1.6f && invencible <= 0) {
+                    if (T >= inicioParry && T - inicioParry < 0.3f) {
+                        q.mio = true;
+                        q.v = Vector3Scale(q.v, -1);
+                        q.t = 2;
+                    } else {
+                        float n = std::hypot(q.v.x, q.v.z);
+                        herir(q.dano, n > 0 && (-q.v.x * std::sin(cara) - q.v.z * std::cos(cara)) / n > 0.2f);
+                        if (vida <= 0) muerto = true;
+                        fuera = true;
+                    }
+                }
+            } else {
+                for (Enemigo &en : enemigos)
+                    if (en.estado != 3 && std::hypot(q.p.x - en.pos.x, q.p.z - en.pos.z) < 0.9f) {
+                        en.hp -= 30;
+                        en.estado = 2;
+                        en.t = 2.4f;
+                        fuera = true;
+                        break;
+                    }
+            }
+            if (fuera) { disparos.erase(disparos.begin() + k); } else k++;
+        }
+
         if (muerto && muerte < 0) {   // como en el original: se desarma y sale GAME OVER
             muerte = 0;
             romper = true;
@@ -1067,6 +1313,12 @@ int main() {
             Vec(hoja, "fogRange", niebla, SHADER_UNIFORM_VEC2);
         }
 
+        if (primera && !enMenu && intro >= 3.4f && muerte < 0) {
+            camX = pj.x; camY = pj.y + 1.75f; camZ = pj.z;
+            cam.position = {camX, camY, camZ};
+            cam.target = {camX + cx * cp * 4, camY - sp * 4, camZ + cz * cp * 4};
+        }
+
         // que celdas quedan delante de la camara y dentro de la niebla
         std::vector<std::pair<float, const Grupo *>> visibles;
         {
@@ -1154,8 +1406,15 @@ int main() {
             for (const auto &v : visibles)
                 if (v.second->tipo >= desde && v.second->tipo <= hasta) una(*v.second, MatrixIdentity());
             // el personaje viaja con los datos del cementerio
+            bool sinCuerpo = primera && !enMenu && intro >= 3.4f && muerte < 0;
             for (const Grupo &g : zonas[0].grupos)
-                if (g.art >= 0 && g.tipo >= desde && g.tipo <= hasta) una(g, mundo[g.art]);
+                if (!sinCuerpo && g.art >= 0 && g.tipo >= desde && g.tipo <= hasta) una(g, mundo[g.art]);
+            for (int h = 0; h < 4; h++) {
+                if (sinCuerpo && h != 0) continue;
+                if (puesto[h] < 0 || puesto[h] >= (int)objetos.size()) continue;
+                for (const Grupo &g : objetos[puesto[h]])
+                    if (g.art >= 0 && g.art < (int)mundo.size() && g.tipo >= desde && g.tipo <= hasta) una(g, mundo[g.art]);
+            }
         };
         dibujar(0, 1);          // solido
         dibujar(4, 4);          // hojas
@@ -1165,10 +1424,13 @@ int main() {
             const Enemigo &en = enemigos[i];
             if (enMenu || Vector3Distance(en.pos, pj) > 45) continue;
             if (Vector3DotProduct(Vector3Subtract(en.pos, cam.position), Vector3Subtract(cam.target, cam.position)) < -2) continue;
-            std::vector<Art> p = artsEnemigo;
+            if (en.estado == 3 && en.muerte <= 0) continue;
+            const Especie &es = especies[en.clase];
+            std::vector<Art> p = es.arts;
             bool cae = en.estado == 3;
-            bool va = en.estado == 0 && std::hypot(pj.x - en.pos.x, pj.z - en.pos.z) > ene[3] &&
+            bool va = en.estado == 0 && std::hypot(pj.x - en.pos.x, pj.z - en.pos.z) > es.alcance &&
                       std::hypot(pj.x - en.pos.x, pj.z - en.pos.z) <= 35;
+            if (es.huesos) {
             float a = va ? 0.6f : 0.0f, ph = T * 8 + i, w = std::sin(ph) * a;
             float alto = 0.8f + fabsf(std::cos(ph)) * a * 0.09f - fabsf(w) * 0.02f;
             p[1].rot[0] = w;
@@ -1183,18 +1445,47 @@ int main() {
             p[6].rot[0] = en.estado == 2 ? 0.4f : 0;
             p[7].rot[0] = -2.6f * alza + 0.7f * tajada;
             p[8].rot[0] = -0.35f - alza;
+            }
             float tumbo = cae ? -fminf(1.5f, (1.4f - en.muerte) * 4) : 0;
             float hunde = cae && en.muerte < 0.6f ? 0.6f - en.muerte : 0;
             float vaiven = en.estado == 2 && en.parado ? std::sin(T * 9) * 0.16f : 0;
-            Matrix r = MatrixMultiply(MatrixScale(ene[4], ene[4], ene[4]), MatrixRotateZ(vaiven));
+            // los que no tienen huesos se mueven enteros: la baba salta, el fatuo flota
+            float ancho_ = es.escala, alto_ = es.escala, sube = 0;
+            if (en.clase == 3) {
+                float k = std::sin(T * 6 + i);
+                alto_ *= 1 + 0.18f * k;
+                ancho_ *= 1 - 0.1f * k;
+                if (va) sube = fabsf(std::sin(T * 5 + i)) * 0.45f;
+            } else if (en.clase == 2) sube = 1.25f + std::sin(T * 3 + i) * 0.18f;   // flota
+            else if (en.clase == 4 && va) sube = fabsf(std::sin(T * 14 + i)) * 0.08f;
+            Matrix r = MatrixMultiply(MatrixScale(ancho_, alto_, ancho_), MatrixRotateZ(vaiven));
             r = MatrixMultiply(r, MatrixRotateX(tumbo));
             r = MatrixMultiply(r, MatrixRotateY(en.giro));
-            r = MatrixMultiply(r, MatrixTranslate(en.pos.x, -hunde, en.pos.z));
+            r = MatrixMultiply(r, MatrixTranslate(en.pos.x, sube - hunde, en.pos.z));
             std::vector<Matrix> m(p.size());
             for (size_t k = 0; k < p.size(); k++)
                 m[k] = MatrixMultiply(Local(p[k].pos, p[k].rot), p[k].padre < 0 ? r : m[p[k].padre]);
-            for (const Grupo &g : mallasEnemigo)
-                if (g.tipo <= 1) una(g, m[g.art]);
+            for (const Grupo &g : es.mallas)
+                if (g.tipo <= 2) una(g, m[g.art]);
+            if (es.mallas.size() && en.clase == 2) {
+                BeginBlendMode(BLEND_ADDITIVE);
+                DrawSphere({en.pos.x, sube, en.pos.z}, 0.45f, {90, 60, 160, 90});
+                EndBlendMode();
+            }
+        }
+        for (const Botin &b : suelo) {   // brillo sobre cada objeto caido
+            Color c = b.objeto % 2 ? Color{200, 210, 230, 255} : Color{190, 120, 70, 255};
+            float alto = 0.45f + std::sin(T * 3) * 0.08f;
+            DrawCube({b.pos.x, alto, b.pos.z}, 0.28f, 0.28f, 0.28f, c);
+            DrawCube({b.pos.x, 0.03f, b.pos.z}, 0.6f, 0.04f, 0.6f, c);
+        }
+        for (const Disparo &q : disparos) {
+            if (zona != 1) break;
+            Color c = q.mio ? Color{120, 220, 255, 255} : Color{176, 80, 255, 255};
+            DrawSphere(q.p, 0.17f, c);
+            BeginBlendMode(BLEND_ADDITIVE);
+            DrawSphere(q.p, 0.34f, {c.r, c.g, c.b, 80});
+            EndBlendMode();
         }
         for (const Polvo &p : polvo) {
             float lado = p.t > 0.3f ? 0.1f : 0.1f * p.t / 0.3f;
@@ -1263,7 +1554,14 @@ int main() {
             Rectangle a = enMenu ? Rectangle{sw / 2, 0, sw / 2, sh} : Rectangle{0, 0, sw, sh};
             rlDrawRenderBatchActive();
             rlDisableColorBlend();
-            DrawTexturePro(destino.texture, de, a, {0, 0}, 0, WHITE);
+            {
+                float r[2] = {ancho, altoT}, estilo = (float)aj.estilo;
+                SetShaderValue(filtro, GetShaderLocation(filtro, "r"), r, SHADER_UNIFORM_VEC2);
+                SetShaderValue(filtro, GetShaderLocation(filtro, "estilo"), &estilo, SHADER_UNIFORM_FLOAT);
+                if (aj.estilo > 0) BeginShaderMode(filtro);
+                DrawTexturePro(destino.texture, de, a, {0, 0}, 0, WHITE);
+                if (aj.estilo > 0) EndShaderMode();
+            }
             rlDrawRenderBatchActive();
             rlEnableColorBlend();
         }
@@ -1307,7 +1605,82 @@ int main() {
                 texto("Contador de FPS", W / 2, 176, 14, CREMA);
                 if (boton(W / 2 - 112, 192, 108, 38, "Sí", true, aj.fps == 1)) { aj.fps = 1; guardar(); }
                 if (boton(W / 2 + 4, 192, 108, 38, "No", true, aj.fps == 0)) { aj.fps = 0; guardar(); }
-                if (boton(x, 290, 300, 42, "Volver", true, false)) capa = 1;
+                texto("Estilo gráfico", W / 2, 248, 14, CREMA);
+                if (boton(W / 2 - 170, 262, 108, 36, "PS1 retro", true, aj.estilo == 1)) { aj.estilo = 1; guardar(); }
+                if (boton(W / 2 - 54, 262, 108, 36, "PS2", true, aj.estilo == 2)) { aj.estilo = 2; guardar(); }
+                if (boton(W / 2 + 62, 262, 108, 36, "Sin filtro", true, aj.estilo == 0)) { aj.estilo = 0; guardar(); }
+                if (boton(x, 320, 300, 42, "Volver", true, false)) capa = 1;
+            } else if (capa == 7) {
+                const char *nombres[5] = {"Vida +15", "Fuerza +4", "Recuperar aguante +5", "Poción inicial +1", "Más botín"};
+                DrawRectangle(0, 0, (int)sw, (int)sh, {6, 9, 20, 240});
+                texto("Altar de almas", W / 2, 30, 28, ORO);
+                texto(TextFormat("Tienes %d almas. Las mejoras son permanentes.", al.almas), W / 2, 66, 14, CREMA);
+                for (int k = 0; k < 5; k++) {
+                    int precio = (al.nivel[k] + 1) * 20;
+                    bool tope = al.nivel[k] >= 5;
+                    const char *t = tope ? TextFormat("%s (máximo)", nombres[k])
+                                         : TextFormat("%s, nivel %d: %d almas", nombres[k], al.nivel[k], precio);
+                    if (boton(W / 2 - 190, 86 + k * 46, 380, 40, t, !tope && al.almas >= precio, false)) {
+                        al.almas -= precio;
+                        al.nivel[k]++;
+                        guardarAlmas();
+                        toco = false;
+                    }
+                }
+                if (boton(W / 2 - 150, 330, 300, 42, "Volver", true, false)) capa = 0;
+            } else if (capa == 6) {
+                DrawRectangle(0, 0, (int)sw, (int)sh, {6, 9, 20, 235});
+                texto("Mochila", W / 2, 22, 24, ORO);
+                float ancho = (W - 40) / 4;
+                for (int k = 0; k < (int)mochila.size() && k < 24; k++)
+                    if (boton(14 + (k % 4) * (ancho + 4), 42 + (k / 4) * 40, ancho, 36, NOMBRE[mochila[k]], true, k == elegido))
+                        elegido = k;
+                if (mochila.empty()) texto("Tu mochila está vacía", W / 2, 140, 15, CREMA);
+                texto(TextFormat("Arma: %s", NOMBRE[puesto[0]]), W / 2, 296, 13, CREMA);
+                texto(TextFormat("%s  /  %s  /  %s", puesto[1] >= 0 ? NOMBRE[puesto[1]] : "sin casco",
+                                 puesto[2] >= 0 ? NOMBRE[puesto[2]] : "sin pecho",
+                                 puesto[3] >= 0 ? NOMBRE[puesto[3]] : "sin escudo"), W / 2, 316, 13, CREMA);
+                bool hay = elegido >= 0 && elegido < (int)mochila.size();
+                if (boton(W / 2 - 185, 336, 180, 40, "Equipar", hay, false)) {
+                    int nuevo = mochila[elegido], h = Hueco(nuevo), antes = puesto[h];
+                    puesto[h] = nuevo;
+                    if (antes >= 0) mochila[elegido] = antes;
+                    else { mochila.erase(mochila.begin() + elegido); elegido = -1; }
+                    golpe = golpeArma[Arma(puesto[0])];
+                }
+                if (boton(W / 2 + 5, 336, 180, 40, "Cerrar", true, false)) capa = 0;
+            } else if (capa == 5) {
+                const char *frases[8] = {
+                    "¿Qué se te ofrece hoy, huesitos?",
+                    "Fiado no hay. El último que me debía oro ahora es un perchero.",
+                    "Miau... digo, buenas noches. Muy profesional todo.",
+                    "Estás en los huesos. Deberías comer algo. Ah, cierto.",
+                    "No me mires así, no tienes ni párpados.",
+                    "Ese caballo no está en venta. Es mi contador.",
+                    "¡Vendido! No acepto devoluciones.",
+                    "Eso no alcanza, huesitos. ¿Buscaste entre tus costillas?"};
+                DrawRectangle(0, 0, (int)sw, (int)sh, {6, 9, 20, 228});
+                texto("El gato mercader", W / 2, 30, 26, ORO);
+                letras += GetFrameTime() * 26;   // se escribe letra a letra
+                {
+                    const char *f = frases[frase];
+                    int total = (int)strlen(f), n = (int)letras < total ? (int)letras : total;
+                    while (n < total && (f[n] & 0xC0) == 0x80) n++;   // no partir acentos
+                    std::string parte(f, n);
+                    texto(parte.c_str(), W / 2, 72, 15, CREMA);
+                }
+                texto(TextFormat("Oro: %d", oro), W / 2, 110, 18, AMARILLO);
+                if (boton(W / 2 - 245, 132, 240, 46, "Poción - 20", true, false)) {
+                    if (oro >= 20) { oro -= 20; pociones++; frase = 6; }
+                    else frase = 7;
+                    letras = 0;
+                }
+                boton(W / 2 + 5, 132, 240, 46, "Polvo de mejora - 40", false, false);
+                boton(W / 2 - 245, 186, 240, 46, "Cerveza de cripta - 15", false, false);
+                boton(W / 2 + 5, 186, 240, 46, "Caballo - 5000", false, false);
+                texto(TextFormat("Tienes %d pociones", pociones), W / 2, 254, 13, CREMA);
+                if (boton(W / 2 - 185, 290, 180, 42, "Chisme", true, false)) { frase = GetRandomValue(0, 5); letras = 0; }
+                if (boton(W / 2 + 5, 290, 180, 42, "Adiós, michi", true, false)) capa = 0;
             } else if (capa == 4) {
                 DrawRectangle(0, 0, (int)sw, (int)sh, {6, 9, 20, 222});
                 texto(TextFormat("Nivel %d", nivel), W / 2, 70, 34, ORO);
@@ -1344,7 +1717,7 @@ int main() {
                 boton(10, 190, m - 20, 38, "Multijugador", false, false);
                 texto("Más", 28, 242, 16, AMARILLO);
                 boton(10, 254, m - 20, 38, "Personaje y clase", false, false);
-                boton(10, 296, m - 20, 38, "Mejoras (0 almas)", false, false);
+                if (boton(10, 296, m - 20, 38, TextFormat("Mejoras (%d almas)", al.almas), true, false)) { capa = 7; toco = false; }
                 if (boton(10, 338, m - 20, 38, "Opciones", true, false)) { capa = 1; toco = false; }
                 if (nueva) { empezar(); toco = false; }
                 if (seguir) { continuar(); toco = false; }
@@ -1363,13 +1736,14 @@ int main() {
         for (const Enemigo &en : enemigos) {
             if (zona != 1) break;
             if (en.estado == 3 || Vector3Distance(en.pos, pj) > 16) continue;
-            Vector3 alto = {en.pos.x, 2.3f * ene[4], en.pos.z};
+            const Especie &es = especies[en.clase];
+            Vector3 alto = {en.pos.x, es.huesos ? 2.3f * es.escala : 1.8f, en.pos.z};
             Vector3 hacia = Vector3Subtract(alto, cam.position);
             if (Vector3DotProduct(hacia, Vector3Subtract(cam.target, cam.position)) <= 0) continue;
             Vector2 p = GetWorldToScreen(alto, cam);
             int ancho = (int)(56 * u), grueso = (int)(5 * u);
             DrawRectangle((int)p.x - ancho / 2, (int)p.y, ancho, grueso, BLACK);
-            DrawRectangle((int)p.x - ancho / 2, (int)p.y, (int)(ancho * fmaxf(0, en.hp / ene[0])), grueso, RED);
+            DrawRectangle((int)p.x - ancho / 2, (int)p.y, (int)(ancho * fmaxf(0, en.hp / es.vida)), grueso, RED);
         }
         auto pegar = [&](const Imagen &im, float x, float y, float parte) {
             Rectangle de = {0, 0, im.t.width * parte, (float)im.t.height};
@@ -1383,14 +1757,20 @@ int main() {
         for (int b = 0; b < 5; b++)
             pegar(botones[b], centro[b].x - botones[b].w * u / 2, centro[b].y - botones[b].h * u / 2, 1);
         {
-            Texture2D t = imgPocion[pociones < 0 ? 0 : (pociones > 3 ? 3 : pociones)];
+            Texture2D t = imgPocion[0];
             Rectangle de = {0, 0, (float)t.width, (float)t.height};
             Rectangle a = {centroPocion.x - cajaPocion[2] * u / 2, centroPocion.y - cajaPocion[3] * u / 2,
                            cajaPocion[2] * u, cajaPocion[3] * u};
             DrawTexturePro(t, de, a, {0, 0}, 0, WHITE);
+            Vector2 c = {centroPocion.x + a.width * 0.21f, centroPocion.y - a.height * 0.21f};
+            DrawCircleV(c, a.width * 0.16f, CREMA);
+            DrawCircleV(c, a.width * 0.14f, {176, 22, 34, 255});
+            texto(TextFormat("%d", pociones), c.x / u, c.y / u, 13, CREMA);
         }
         boton(W - 100, 8, 90, 32, "Opciones", true, false);
         boton(W - 198, 8, 90, 32, "Guardar", true, false);
+        boton(W - 296, 8, 90, 32, "Mochila", true, false);
+        boton(W - 394, 8, 90, 32, "Vista", true, primera);
         {   // minimapa del original: 130 px, gira con la camara
             Vector2 c = {75 * u, 117 * u};
             float radio = 63.4f * u, esc = 130.0f / 160.0f, E = 80.0f / 60.0f;
@@ -1417,6 +1797,11 @@ int main() {
             DrawRing({cx * u, (y + 1) * u}, 9.8f * u, 11 * u, 0, 360, 32, ORO);
             texto(TextFormat("%d", nivel), cx, y + 1, 13, CREMA);
         }
+        texto(TextFormat("Oro: %d", oro), 75, 192, 14, AMARILLO);
+        cartel -= GetFrameTime();
+        if (cartel > 0) texto(aviso2, W / 2, 84, 16, AMARILLO);
+        if (zona == 1 && capa == 0 && std::hypot(pj.x + 9.6f, pj.z + 3.7f) < 3.5f)
+            boton(W / 2 - 105, 300, 210, 44, "Hablar con el gato", true, false);
         guardado -= GetFrameTime();
         if (guardado > 0) texto("Partida guardada", W / 2, 60, 15, AMARILLO);
         if (pendientes > 0 && capa == 0 && atk <= 0) { capa = 4; apretado = false; }
