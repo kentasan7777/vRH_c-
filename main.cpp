@@ -1,4 +1,4 @@
-// El valle del Rey Hueco - etapa 14: mejoras con almas, vista en primera persona y estilo PS2 / PS1
+// El valle del Rey Hueco - etapa 20: efectos de sonido y texturas mucho mas ligeras
 // datos.bin contiene geometria, texturas, luces y shaders sacados del juego en marcha.
 #include "raylib.h"
 #include "raymath.h"
@@ -63,6 +63,8 @@ struct Partida {
     int nbolsa = 0;
     int bolsa[24] = {0};
     int puesto[4] = {0, -1, -1, -1};   // arma, casco, pecho, escudo
+    int cervezas = 0;
+    int llave = 0, fallos = 0, altar = 0;
 };
 struct Botin { Vector3 pos; int objeto; };
 
@@ -73,7 +75,7 @@ static const char *NOMBRE[14] = {"Espada oxidada", "Espada de hierro", "Daga oxi
 static int Hueco(int i) { return i < 8 ? 0 : (i - 8) / 2 + 1; }
 static int Arma(int i) { return i / 2; }   // 0 espada, 1 daga, 2 hacha, 3 mazo
 struct Ajustes { int musica = 5, sonidos = 7, res = 3, fps = 1, estilo = 2; };
-struct Almas { int almas = 0, nivel[5] = {0, 0, 0, 0, 0}; };   // mejoras permanentes
+struct Almas { int almas = 0, nivel[6] = {0, 0, 0, 0, 0, 0}; };   // mejoras permanentes
 
 // filtro "PS2" del original: color separado, brillo, tono, lineas y vineta
 static const char *FILTRO = R"(#version 100
@@ -109,6 +111,45 @@ struct Polvo { Vector3 p, v; float t; Color c; };
 
 static float Lim(float v) { return Clamp(v, 0, 1); }
 static float Suave(float v) { return v * v * (3 - 2 * v); }
+
+// ---- sonidos del original: ondas y ruido filtrado, generados al arrancar ----
+// forma: 0 seno, 1 cuadrada, 2 triangulo, 3 sierra, 4 ruido grave, 5 ruido agudo, 6 ruido de banda
+struct Capa { int forma; float f, dura, vol, fin; };
+static Sound Sintetizar(std::initializer_list<Capa> capas) {
+    const int sr = 22050;
+    float largo = 0;
+    for (const Capa &c : capas) largo = fmaxf(largo, c.dura);
+    std::vector<float> mezcla((int)(largo * sr) + 1, 0.0f);
+    for (const Capa &c : capas) {
+        float fase = 0, x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+        int n = (int)(c.dura * sr);
+        for (int i = 0; i < n; i++) {
+            float k = (float)i / n;
+            float f = c.fin > 0 ? c.f * std::pow(c.fin / c.f, k) : c.f;
+            float env = c.vol * std::pow(0.001f / c.vol, k), v;
+            if (c.forma <= 3) {
+                fase += f / sr;
+                fase -= std::floor(fase);
+                v = c.forma == 0 ? std::sin(fase * 6.2832f) : c.forma == 1 ? (fase < 0.5f ? 1.0f : -1.0f)
+                    : c.forma == 2 ? 4 * fabsf(fase - 0.5f) - 1 : 2 * fase - 1;
+            } else {   // ruido por un filtro de segundo orden, como BiquadFilter
+                float x = GetRandomValue(-1000, 1000) / 1000.0f;
+                float w = 6.2832f * fminf(f, sr * 0.45f) / sr, cw = std::cos(w), al = std::sin(w) / 2;
+                float b0, b1, b2, a0 = 1 + al, a1 = -2 * cw, a2 = 1 - al;
+                if (c.forma == 4) { b1 = 1 - cw; b0 = b2 = b1 / 2; }
+                else if (c.forma == 5) { b1 = -(1 + cw); b0 = b2 = (1 + cw) / 2; }
+                else { b0 = al; b1 = 0; b2 = -al; }
+                v = (b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2) / a0;
+                x2 = x1; x1 = x; y2 = y1; y1 = v;
+            }
+            mezcla[i] += v * env;
+        }
+    }
+    std::vector<short> m(mezcla.size());
+    for (size_t i = 0; i < m.size(); i++) m[i] = (short)(Clamp(mezcla[i], -1, 1) * 30000);
+    Wave onda = {(unsigned int)m.size(), (unsigned int)sr, 16, 1, m.data()};
+    return LoadSoundFromWave(onda);
+}
 
 static unsigned char Byte(float v) { return (unsigned char)(Clamp(v, 0, 1) * 255.0f + 0.5f); }
 
@@ -508,7 +549,57 @@ int main() {
     }
     std::vector<Nido> cuevas(l.i());
     for (Nido &n : cuevas) { n.clase = l.i(); l.f(&n.p.x, 2); }
+    // ---- etapa 15: sentarse, beber y golpe borracho (grabados del original) ----
+    int baseJ = (int)tex.size();
+    for (int k = l.i(); k > 0; k--) {
+        int cerca = l.i(), repite = l.i(), n = 0;
+        const unsigned char *png = l.bytes(&n);
+        Image im = LoadImageFromMemory(".png", png, n);
+        Texture2D t = LoadTextureFromImage(im);
+        texOpaca.push_back(SinHuecos(im));
+        UnloadImage(im);
+        SetTextureFilter(t, cerca ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_BILINEAR);
+        SetTextureWrap(t, repite ? TEXTURE_WRAP_REPEAT : TEXTURE_WRAP_CLAMP);
+        tex.push_back(t);
+    }
+    std::vector<Grupo> jarra;
+    for (int k = l.i(); k > 0; k--) {
+        Grupo g;
+        g.art = l.i(); g.tex = l.i(); g.tipo = l.i();
+        int n = l.i();
+        if (g.tex >= 0) g.tex += baseJ;
+        g.malla = CrearMalla(l, n);
+        jarra.push_back(g);
+    }
+    Cuadro asiento(72);   // 66 de articulaciones + cuerpo (2) + posicion (3) + giro
+    l.f(asiento.data(), 72);
+    Golpe beber_, ebrio;
+    for (Golpe *g : {&beber_, &ebrio}) {
+        l.f(&g->dur, 1);
+        g->cuadros.resize(l.i(), Cuadro(72));
+        for (Cuadro &c : g->cuadros) l.f(c.data(), 72);
+    }
+    // ---- etapa 16: los iconos originales ----
+    Texture2D icono[21];
+    for (int k = 0; k < 21; k++) {
+        int n = 0;
+        const unsigned char *png = l.bytes(&n);
+        Image im = LoadImageFromMemory(".png", png, n);
+        icono[k] = LoadTextureFromImage(im);
+        UnloadImage(im);
+        SetTextureFilter(icono[k], TEXTURE_FILTER_POINT);
+    }
+    RenderTexture2D retrato = LoadRenderTexture(360, 460);   // tu personaje en la mochila
+    int cartas[3] = {0, 1, 2}, rareza[3] = {1, 1, 1};
+    int surtido[3] = {10, 4, 8}, renovadas = 0;
+    Rectangle marcaGato = {0, 0, 0, 0}, marcaTronco = {0, 0, 0, 0}, marcaPie = {0, 0, 0, 0};
     UnloadFileData(datos);   // ya se leyo todo
+    int cervezas = 0;
+    bool sentado = false;
+    float trago = 0, borracho = 0;
+    int claveGolpe = 0;
+    bool llave = false, altarUsado = false, cercaAltar = false;
+    int fallos = 0;
     int pociones = 3;
 
     // golpe sordo al caer de la tumba
@@ -615,6 +706,26 @@ int main() {
     rlSetClipPlanes(0.3, 450.0);
     ponerZona(1);
     PlayMusicStream(musicaMenu);
+    enum { S_ESPADA, S_DAGA, S_HACHA, S_MAZO, S_DOLOR, S_BLOQUEO, S_PARRY, S_DEVUELTO, S_MUERE, S_SALTO,
+           S_TRAGO, S_ORO, S_ACIERTO, S_PASO1, S_PASO2, S_BOTON, NSON };
+    Sound son[NSON] = {
+        Sintetizar({{6, 900, 0.18f, 0.6f, 3500}}),
+        Sintetizar({{5, 3000, 0.08f, 0.5f, 0}}),
+        Sintetizar({{6, 400, 0.28f, 0.8f, 1500}}),
+        Sintetizar({{4, 200, 0.35f, 0.9f, 700}, {0, 90, 0.3f, 0.4f, 45}}),
+        Sintetizar({{1, 140, 0.2f, 0.35f, 50}}),
+        Sintetizar({{6, 1400, 0.12f, 0.8f, 0}}),
+        Sintetizar({{6, 600, 0.2f, 0.4f, 2200}}),
+        Sintetizar({{2, 1700, 0.3f, 0.3f, 0}}),
+        Sintetizar({{6, 500, 0.3f, 0.7f, 2000}}),
+        Sintetizar({{1, 220, 0.12f, 0.25f, 90}}),
+        Sintetizar({{0, 190, 0.13f, 0.35f, 80}}),
+        Sintetizar({{1, 880, 0.15f, 0.2f, 0}}),
+        Sintetizar({{6, 2500, 0.1f, 0.7f, 0}}),
+        Sintetizar({{0, 96, 0.08f, 0.45f, 40}, {6, 1600, 0.04f, 0.25f, 0}}),
+        Sintetizar({{0, 78, 0.08f, 0.45f, 40}, {6, 1100, 0.04f, 0.25f, 0}}),
+        Sintetizar({{1, 440, 0.15f, 0.3f, 0}})};
+    int pisada = 0;
     Ajustes aj;
     {
         int n = 0;
@@ -627,7 +738,7 @@ int main() {
     {
         int n = 0;
         unsigned char *d = LoadFileData("almas.bin", &n);
-        if (d && n == (int)sizeof(Almas)) memcpy(&al, d, sizeof(Almas));
+        if (d && n >= (int)sizeof(Almas) - 4 && n <= (int)sizeof(Almas)) memcpy(&al, d, n);
         if (d) UnloadFileData(d);
     }
     auto guardarAlmas = [&]() { SaveFileData("almas.bin", &al, (int)sizeof(Almas)); };
@@ -636,6 +747,7 @@ int main() {
         SetMusicVolume(musicaMenu, aj.musica * 0.05f);   // mismas ganancias que el original
         if (mp3) SetMusicVolume(musica, aj.musica * 0.05f);
         for (Sound *x : {&tajo, &voltereta, &golpeSuelo}) SetSoundVolume(*x, aj.sonidos * 0.07f);
+        for (int k = 0; k < NSON; k++) SetSoundVolume(son[k], aj.sonidos * 0.07f);
         int lineas = aj.res == 1 ? 1080 : aj.res == 2 ? 900 : aj.res == 5 ? 480 : 720;
         if (aj.estilo == 1) lineas = 360;
         int alto = sh0 < lineas ? sh0 : lineas;
@@ -674,7 +786,7 @@ int main() {
         int n = 0;
         unsigned char *d = LoadFileData("partida.bin", &n);
         // tambien valen las partidas de etapas anteriores, que eran mas cortas
-        if (d && n >= (int)sizeof(Partida) - (8 + 29 * 4) && n <= (int)sizeof(Partida)) {
+        if (d && n >= (int)sizeof(Partida) - (8 + 33 * 4) && n <= (int)sizeof(Partida)) {
             memcpy(&salvada, d, n);
             hayPartida = salvada.version == 1;
         }
@@ -722,6 +834,12 @@ int main() {
         nivel = 1;
         xp = mov = pendientes = 0;
         oro = cofres = 0;
+        cervezas = 0;
+        llave = altarUsado = false;
+        fallos = 0;
+        sentado = false;
+        trago = borracho = 0;
+        claveGolpe = -9;
         mochila.clear();
         suelo.clear();
         puesto[0] = 0;
@@ -750,15 +868,20 @@ int main() {
         pociones = p.pociones; bajas = p.bajas;
         vidaMax = p.vidaMax; vida = p.vida; fuerza = p.fuerza;
         oro = p.oro; cofres = p.cofres;
+        cervezas = p.cervezas;
+        llave = p.llave != 0; fallos = p.fallos; altarUsado = p.altar != 0;
         for (int k = 0; k < p.nbolsa && k < 24; k++)
             if (p.bolsa[k] >= 0 && p.bolsa[k] < 14) mochila.push_back(p.bolsa[k]);
         for (int k = 0; k < 4; k++) puesto[k] = p.puesto[k] < 14 ? p.puesto[k] : -1;
         if (puesto[0] < 0) puesto[0] = 0;
         golpe = golpeArma[Arma(puesto[0])];
+        claveGolpe = -9;
     };
     auto guardarPartida = [&]() {
         salvada = Partida{1, zona, nivel, xp, mov, pendientes, pociones, bajas, pj.x, pj.z, yaw, vida, vidaMax, fuerza, oro, cofres};
         salvada.nbolsa = (int)mochila.size();
+        salvada.cervezas = cervezas;
+        salvada.llave = llave; salvada.fallos = fallos; salvada.altar = altarUsado;
         for (int k = 0; k < salvada.nbolsa && k < 24; k++) salvada.bolsa[k] = mochila[k];
         for (int k = 0; k < 4; k++) salvada.puesto[k] = puesto[k];
         hayPartida = SaveFileData("partida.bin", &salvada, (int)sizeof(Partida));
@@ -836,8 +959,15 @@ int main() {
             else if (p.x > sw - 206 * u && p.x <= sw - 108 * u && p.y < 46 * u) zona = 9;   // Guardar
             if (p.x > sw - 304 * u && p.x <= sw - 206 * u && p.y < 46 * u) zona = 11;   // Mochila
             if (p.x > sw - 402 * u && p.x <= sw - 304 * u && p.y < 46 * u) zona = 12;   // Vista
-            bool juntoAlGato = zona != 8 && std::hypot(pj.x + 9.6f, pj.z + 3.7f) < 3.5f && std::hypot(pj.x, pj.z) < 20;
-            if (juntoAlGato && fabsf(p.x - sw / 2) < 105 * u && p.y > 300 * u && p.y < 346 * u) zona = 10;
+            // botones flotantes sobre el gato y el tronco
+            if (CheckCollisionPointRec(p, marcaGato)) zona = 10;
+            if (CheckCollisionPointRec(p, marcaTronco)) zona = 13;
+            if (CheckCollisionPointRec(p, marcaPie)) zona = 14;
+            // barra rapida de 6 huecos, abajo al centro
+            for (int h = 0; h < 6; h++) {
+                Rectangle hueco = {sw / 2 + (-153 + h * 51) * u, 339 * u, 46 * u, 46 * u};
+                if (CheckCollisionPointRec(p, hueco)) zona = 20 + h;
+            }
             Dedo d = {id, zona, p};
             bool nuevo = true;
             for (const Dedo &v : dedos) if (v.id == id) { d = v; nuevo = false; }
@@ -857,6 +987,25 @@ int main() {
             else if (d.zona == 9) { if (nuevo) guardarPartida(); }
             else if (d.zona == 12) { if (nuevo) primera = !primera; }
             else if (d.zona == 11) { if (nuevo) { capa = 6; vale = false; elegido = -1; } }
+            else if (d.zona == 13) {
+                if (nuevo && !sentado) { sentado = true; atk = 0; primera = false; }
+                else if (nuevo && trago <= 0) {
+                    if (cervezas > 0) { cervezas--; trago = beber_.dur; aviso2 = "Salud, huesitos..."; }
+                    else aviso2 = "Cómprale una cerveza al gato";
+                    cartel = 2.5f;
+                }
+            } else if (d.zona == 14) { if (nuevo) { sentado = false; trago = 0; } }
+            else if (d.zona >= 20) {
+                if (nuevo) {   // el hueco 0 es el arma puesta; los demas, las armas guardadas
+                    int cual = d.zona - 20, visto = 0;
+                    for (size_t m = 0; cual > 0 && m < mochila.size(); m++)
+                        if (Hueco(mochila[m]) == 0 && ++visto == cual) {
+                            std::swap(mochila[m], puesto[0]);
+                            claveGolpe = -9;
+                            break;
+                        }
+                }
+            }
             else if (d.zona == 10) { if (nuevo) { capa = 5; vale = false; frase = GetRandomValue(0, 7); letras = 0; } }
             else if (nuevo) pide[d.zona - 2] = true;
             ahora.push_back(d);
@@ -867,6 +1016,7 @@ int main() {
         if (beber && pociones > 0 && vida < vidaMax) {
             pociones--;
             vida = fminf(vidaMax, vida + 50);
+            PlaySound(son[S_TRAGO]);
         }
 
         // ---- acciones: mismos costes y tiempos que en el original ----
@@ -887,17 +1037,19 @@ int main() {
             energia -= 10;
             subida = 8;
             salto = 0.01f;
+            PlaySound(son[S_SALTO]);
         }
         if (pide[3] && parry <= 0 && atk <= 0 && rodar <= 0 && energia >= 12) {
             energia -= 12;
             parry = movs[2].dur;
             inicioParry = T + 0.1f;
+            PlaySound(son[S_PARRY]);
         }
         if (parry > 0) bloquea = false;
         if (atacando && atk <= 0 && parry <= 0 && rodar <= 0 && energia >= 12) {
             energia -= 12;
             atk = golpe.dur;
-            PlaySound(tajo);
+            PlaySound(son[S_ESPADA + Arma(puesto[0])]);
             pego = false;
             if (zona == 1)   // se encara al enemigo cercano
                 for (const Enemigo &en : enemigos)
@@ -936,8 +1088,16 @@ int main() {
         } else if (anda) {
             float n = std::hypot(mx, mz);
             if (atk <= 0) cara = std::atan2(mx, mz);
-            pj.x += mx / n * velocidad * (1 + mov * 0.06f) * dt;
-            pj.z += mz / n * velocidad * (1 + mov * 0.06f) * dt;
+            pj.x += mx / n * velocidad * (1 + mov * 0.06f + al.nivel[5] * 0.04f) * dt;
+            pj.z += mz / n * velocidad * (1 + mov * 0.06f + al.nivel[5] * 0.04f) * dt;
+        }
+
+        if (anda && salto <= 0 && rodar <= 0 && !sentado) {   // un paso por cada pisada de la animacion
+            int paso = (int)std::floor(T * 10 / PI);
+            if (paso != pisada) {
+                pisada = paso;
+                PlaySound(son[paso % 2 ? S_PASO1 : S_PASO2]);
+            }
         }
 
         // ---- portones entre el cementerio y el valle ----
@@ -969,7 +1129,7 @@ int main() {
                 }
                 cartel = 2.5f;
                 soltar({sitios[k].x, 0.8f, sitios[k].y}, 30, 255, 205, 70, 2.0f);
-                PlaySound(golpeSuelo);
+                PlaySound(son[S_ORO]);
             }
         }
 
@@ -979,10 +1139,64 @@ int main() {
             bool enEstaZona = (b.pos.x < -300) == (zona == 0);
             if (enEstaZona && std::hypot(pj.x - b.pos.x, pj.z - b.pos.z) < 1.4f && mochila.size() < 24) {
                 mochila.push_back(b.objeto);
+                PlaySound(son[S_ORO]);
                 aviso2 = NOMBRE[b.objeto];
                 cartel = 2.5f;
                 suelo.erase(suelo.begin() + k);
             } else k++;
+        }
+
+        // ---- altar y portal, al norte del valle ----
+        if (zona == 1 && !enMenu && capa == 0) {
+            float d = std::hypot(pj.x, pj.z + 108);
+            if (d > 3.5f) cercaAltar = false;
+            else if (!altarUsado && !cercaAltar) {
+                cercaAltar = true;
+                if (!llave) aviso2 = "El altar pide la llave. La tiene algún enemigo";
+                else {
+                    llave = false;
+                    altarUsado = true;
+                    aviso2 = "El portal se abre";
+                    soltar({0, 1.7f, -113}, 40, 96, 255, 144, 3.0f);
+                    PlaySound(golpeSuelo);
+                }
+                cartel = 3.5f;
+            }
+            if (altarUsado && std::hypot(pj.x, pj.z + 113) < 1.2f) {
+                aviso2 = "El Bosque frondoso llegará en una próxima etapa";
+                cartel = 2;
+            }
+        }
+
+        // ---- tronco y cerveza ----
+        if (borracho > 0) {
+            borracho -= dt;
+            if (borracho <= 0) { aviso2 = "Se te pasó la borrachera"; cartel = 2.5f; }
+        }
+        if (sentado) {
+            if (jx != 0 || jy != 0) { sentado = false; trago = 0; }   // moverse levanta
+            else {
+                pj = {Clamp(pj.x, -8.6f, -7.4f), 0, -2.3f};
+                cara = PI;
+                if (trago > 0) {
+                    trago -= dt;
+                    if (trago <= 0) {
+                        borracho = 60;
+                        vida = fminf(vidaMax, vida + 25);
+                        aviso2 = "¡Estilo borracho! Tu espada ahora gira";
+                        cartel = 3;
+                    }
+                }
+            }
+        }
+        if (enMenu || zona != 1) { sentado = false; trago = 0; }
+        bool ebrioAhora = borracho > 0 && Arma(puesto[0]) == 0;
+        {   // solo se copia la animacion cuando cambia el arma o la borrachera
+            int clave = ebrioAhora ? -1 : Arma(puesto[0]);
+            if (clave != claveGolpe) {
+                claveGolpe = clave;
+                golpe = ebrioAhora ? ebrio : golpeArma[Arma(puesto[0])];
+            }
         }
 
         // ---- enemigos: perseguir, preparar y golpear ----
@@ -997,9 +1211,13 @@ int main() {
             if (deFrente && bloquea && energia > 0) {
                 dano *= 1 - (puesto[3] >= 0 ? NIEGA[puesto[3] % 2] : 0.25f);
                 energia = fmaxf(0, energia - 20);
+                PlaySound(son[S_BLOQUEO]);
             }
             vida -= dano;
+            PlaySound(son[S_DOLOR]);
             invencible = 0.5f;
+            sentado = false;
+            trago = 0;
         };
         for (Enemigo &en : enemigos) {
             if (zona != 1 || enMenu || capa != 0 || enCine) break;
@@ -1021,6 +1239,7 @@ int main() {
                 float dano = (14 + (puesto[0] % 2 + 1) * 7 + fuerza) * DANO[Arma(puesto[0])] * (en.estado == 2 ? 2 : 1);
                 if (en.critico && en.estado == 2) { dano *= 3; en.critico = false; }
                 en.hp -= dano;
+                PlaySound(son[S_ACIERTO]);
                 if (d > 0.01f) { en.pos.x -= ex / d * 0.4f; en.pos.z -= ez / d * 0.4f; }
                 en.t = fmaxf(0.35f, en.estado == 2 ? en.t : 0);
                 en.estado = 2;
@@ -1028,6 +1247,7 @@ int main() {
             if (en.hp <= 0) {
                 en.estado = 3; en.muerte = 1.4f;
                 bajas++;
+                PlaySound(son[S_MUERE]);
                 oro += 8;
                 int premio = en.clase == 5 ? 80 : es.vida >= 140 ? 40 : es.vida >= 60 ? 20 : 10;
                 int suerte = (premio == 80 ? 100 : premio == 40 ? 75 : premio == 20 ? 40 : 20) + 5 * al.nivel[4];
@@ -1041,6 +1261,16 @@ int main() {
                 }
                 // experiencia y niveles como en el original
                 xp += premio;
+                if (!llave && !altarUsado) {
+                    int fuerzaEn = premio == 80 ? 4 : premio == 40 ? 3 : premio == 20 ? 2 : 1;
+                    fallos++;
+                    if (GetRandomValue(0, 999) < (int)((fuerzaEn * 0.03f + fallos * 0.012f) * 1000)) {
+                        llave = true;
+                        fallos = 0;
+                        aviso2 = "¡Un enemigo soltó la llave! Llévala al altar";
+                        cartel = 4;
+                    }
+                }
                 while (xp >= 30 + nivel * 30) {
                     xp -= 30 + nivel * 30;
                     nivel++;
@@ -1075,6 +1305,7 @@ int main() {
                     if (deFrente && T >= inicioParry && T - inicioParry < 0.3f) {
                         en.estado = 2; en.t = 2.4f;
                         en.parado = en.critico = true;
+                        PlaySound(son[S_DEVUELTO]);
                     } else {
                         herir(es.dano, deFrente);
                         if (vida <= 0) muerto = true;
@@ -1093,6 +1324,7 @@ int main() {
                 if (std::hypot(q.p.x - pj.x, q.p.z - pj.z) < 0.7f && pj.y < 1.6f && invencible <= 0) {
                     if (T >= inicioParry && T - inicioParry < 0.3f) {
                         q.mio = true;
+                        PlaySound(son[S_DEVUELTO]);
                         q.v = Vector3Scale(q.v, -1);
                         q.t = 2;
                     } else {
@@ -1165,6 +1397,24 @@ int main() {
             if (c.size() == 69) { giroCuerpo = c[66]; altoCuerpo = c[67]; }
         }
         // el cuerpo entero gira sobre su centro (voltereta)
+        float giroExtra = 0;
+        if (sentado || (atk > 0 && ebrioAhora && rodar <= 0 && salto <= 0 && parry <= 0)) {
+            const Cuadro *c = &asiento;
+            if (sentado && trago > 0 && !beber_.cuadros.empty()) {
+                int n = (int)beber_.cuadros.size(), k = (int)((1 - trago / beber_.dur) * n);
+                c = &beber_.cuadros[k < 0 ? 0 : (k >= n ? n - 1 : k)];
+            } else if (!sentado && !ebrio.cuadros.empty()) {
+                int n = (int)ebrio.cuadros.size(), k = (int)((1 - atk / ebrio.dur) * n);
+                c = &ebrio.cuadros[k < 0 ? 0 : (k >= n ? n - 1 : k)];
+                giroExtra = (*c)[71] - ebrio.cuadros[0][71];
+            }
+            for (int j = 0; j < 11 && pose.size() == 11; j++) {
+                memcpy(pose[j].pos, &(*c)[j * 6], 12);
+                memcpy(pose[j].rot, &(*c)[j * 6 + 3], 12);
+            }
+            giroCuerpo = (*c)[66];
+            altoCuerpo = (*c)[67];
+        }
         float ex_ = 1, ey_ = 1;
         if (intro < 3.4f) {
             float antes = intro;
@@ -1215,6 +1465,11 @@ int main() {
         Matrix cuerpo = MatrixMultiply(MatrixTranslate(0, -0.7f, 0), MatrixRotateX(giroCuerpo));
         cuerpo = MatrixMultiply(cuerpo, MatrixTranslate(0, altoCuerpo, 0));
         Matrix raiz = MatrixMultiply(cuerpo, MatrixMultiply(MatrixRotateY(cara), MatrixTranslate(pj.x, pj.y, pj.z)));
+        if (sentado || giroExtra != 0) {   // se rehace la raiz con la pose de sentado o el giro
+            cuerpo = MatrixMultiply(MatrixTranslate(0, -0.7f, 0), MatrixRotateX(giroCuerpo));
+            cuerpo = MatrixMultiply(cuerpo, MatrixTranslate(0, altoCuerpo, 0));
+            raiz = MatrixMultiply(cuerpo, MatrixMultiply(MatrixRotateY(cara + giroExtra), MatrixTranslate(pj.x, pj.y, pj.z)));
+        }
         raiz = MatrixMultiply(MatrixScale(ex_, ey_, ex_), raiz);
         std::vector<Matrix> mundo(pose.size());
         for (size_t k = 0; k < pose.size(); k++) {
@@ -1409,6 +1664,9 @@ int main() {
             bool sinCuerpo = primera && !enMenu && intro >= 3.4f && muerte < 0;
             for (const Grupo &g : zonas[0].grupos)
                 if (!sinCuerpo && g.art >= 0 && g.tipo >= desde && g.tipo <= hasta) una(g, mundo[g.art]);
+            if (trago > 0)
+                for (const Grupo &g : jarra)
+                    if (g.art >= 0 && g.art < (int)mundo.size() && g.tipo >= desde && g.tipo <= hasta) una(g, mundo[g.art]);
             for (int h = 0; h < 4; h++) {
                 if (sinCuerpo && h != 0) continue;
                 if (puesto[h] < 0 || puesto[h] >= (int)objetos.size()) continue;
@@ -1479,6 +1737,29 @@ int main() {
             DrawCube({b.pos.x, alto, b.pos.z}, 0.28f, 0.28f, 0.28f, c);
             DrawCube({b.pos.x, 0.03f, b.pos.z}, 0.6f, 0.04f, 0.6f, c);
         }
+        if (zona == 1 && altarUsado) {
+            rlDrawRenderBatchActive();
+            rlDisableBackfaceCulling();
+            for (int i = 0; i < 4; i++) {
+                float R = 1.5f - i * 0.33f, giro = T * (i % 2 ? -1.6f : 1.1f) * (1 + i * 0.4f);
+                float arco = i ? 4.8f : 6.29f;
+                rlBegin(RL_TRIANGLES);
+                rlColor4ub(96, 255, 144, 255);
+                for (int k = 0; k < 28; k++) {
+                    float a = giro + arco * k / 28, b = giro + arco * (k + 1) / 28;
+                    Vector3 p1 = {std::cos(a) * (R - 0.09f), 1.7f + std::sin(a) * (R - 0.09f), -113};
+                    Vector3 p2 = {std::cos(a) * (R + 0.09f), 1.7f + std::sin(a) * (R + 0.09f), -113};
+                    Vector3 p3 = {std::cos(b) * (R + 0.09f), 1.7f + std::sin(b) * (R + 0.09f), -113};
+                    Vector3 p4 = {std::cos(b) * (R - 0.09f), 1.7f + std::sin(b) * (R - 0.09f), -113};
+                    for (const Vector3 &v : {p1, p2, p3, p1, p3, p4}) rlVertex3f(v.x, v.y, v.z);
+                }
+                rlEnd();
+            }
+            rlDrawRenderBatchActive();
+            rlEnableBackfaceCulling();
+            for (int i = 0; i < 10; i++)
+                DrawCube({std::cos(i * 0.349f) * 1.8f, 1.7f + std::sin(i * 0.349f) * 1.8f, -113}, 0.45f, 0.4f, 0.5f, {72, 72, 96, 255});
+        }
         for (const Disparo &q : disparos) {
             if (zona != 1) break;
             Color c = q.mio ? Color{120, 220, 255, 255} : Color{176, 80, 255, 255};
@@ -1546,6 +1827,27 @@ int main() {
         EndMode3D();
         EndTextureMode();
 
+        if (capa == 6) {   // el personaje, de frente, en su propio lienzo
+            Camera3D c = cam;
+            c.position = {pj.x + std::sin(cara + 0.35f) * 3.1f, pj.y + 1.25f, pj.z + std::cos(cara + 0.35f) * 3.1f};
+            c.target = {pj.x, pj.y + 0.9f, pj.z};
+            c.fovy = 40;
+            BeginTextureMode(retrato);
+            ClearBackground({0, 0, 0, 0});
+            BeginMode3D(c);
+            for (int tipo = 0; tipo <= 1; tipo++) {
+                for (const Grupo &g : zonas[0].grupos)
+                    if (g.art >= 0 && g.tipo == tipo) una(g, mundo[g.art]);
+                for (int h = 0; h < 4; h++) {
+                    if (puesto[h] < 0) continue;
+                    for (const Grupo &g : objetos[puesto[h]])
+                        if (g.art >= 0 && g.art < (int)mundo.size() && g.tipo == tipo) una(g, mundo[g.art]);
+                }
+            }
+            EndMode3D();
+            EndTextureMode();
+        }
+
         BeginDrawing();
         ClearBackground(BLACK);
         {
@@ -1579,6 +1881,20 @@ int main() {
             return toco && activo && CheckCollisionPointRec(donde, {x, y, ancho, alto});
         };
         float W = sw / u;
+        auto dibIcono = [&](int i, float x, float y, float lado, unsigned char alfa) {
+            Rectangle de = {0, 0, (float)icono[i].width, (float)icono[i].height};
+            DrawTexturePro(icono[i], de, {x * u, y * u, lado * u, lado * u}, {0, 0}, 0, {255, 255, 255, alfa});
+        };
+        // un hueco con icono, con el borde segun la rareza (gris oxidado, blanco hierro)
+        auto hueco = [&](float x, float y, float lado, int obj, bool marcado) {
+            Rectangle q = {x * u, y * u, lado * u, lado * u};
+            Color borde = obj < 0 ? Color{52, 60, 78, 255} : obj % 2 ? Color{255, 255, 255, 255} : Color{154, 154, 154, 255};
+            if (marcado) borde = {80, 160, 255, 255};
+            DrawRectangleRounded(q, 0.18f, 4, {22, 29, 45, 235});
+            DrawRectangleRoundedLinesEx(q, 0.18f, 4, (marcado ? 2.4f : 1.5f) * u, borde);
+            if (obj >= 0) dibIcono(obj, x + lado * 0.1f, y + lado * 0.1f, lado * 0.8f, 255);
+            return toco && CheckCollisionPointRec(donde, {x, y, lado, lado});
+        };
         // opciones, graficos y game over (se dibujan encima de todo)
         auto capas = [&]() {
             float x = W / 2 - 150;
@@ -1590,8 +1906,8 @@ int main() {
                 if (boton(W / 2 - 50, 130, 44, 32, "-", true, false) && aj.musica > 0) { aj.musica--; guardar(); }
                 if (boton(W / 2 + 6, 130, 44, 32, "+", true, false) && aj.musica < 10) { aj.musica++; guardar(); }
                 texto(TextFormat("Sonidos: %d%%", aj.sonidos * 10), W / 2, 180, 14, CREMA);
-                if (boton(W / 2 - 50, 194, 44, 32, "-", true, false) && aj.sonidos > 0) { aj.sonidos--; guardar(); PlaySound(tajo); }
-                if (boton(W / 2 + 6, 194, 44, 32, "+", true, false) && aj.sonidos < 10) { aj.sonidos++; guardar(); PlaySound(tajo); }
+                if (boton(W / 2 - 50, 194, 44, 32, "-", true, false) && aj.sonidos > 0) { aj.sonidos--; guardar(); PlaySound(son[S_BOTON]); }
+                if (boton(W / 2 + 6, 194, 44, 32, "+", true, false) && aj.sonidos < 10) { aj.sonidos++; guardar(); PlaySound(son[S_BOTON]); }
                 if (!enMenu && boton(x, 250, 300, 40, "Menú principal", true, false)) { alMenu(); toco = false; }
                 if (boton(x, 300, 300, 40, "Volver", true, false)) capa = 0;
             } else if (capa == 2) {
@@ -1611,16 +1927,17 @@ int main() {
                 if (boton(W / 2 + 62, 262, 108, 36, "Sin filtro", true, aj.estilo == 0)) { aj.estilo = 0; guardar(); }
                 if (boton(x, 320, 300, 42, "Volver", true, false)) capa = 1;
             } else if (capa == 7) {
-                const char *nombres[5] = {"Vida +15", "Fuerza +4", "Recuperar aguante +5", "Poción inicial +1", "Más botín"};
+                const char *nombres[6] = {"Vida +15", "Fuerza +4", "Recuperar aguante +5", "Poción inicial +1", "Más botín",
+                                          "Movimiento +4%"};
                 DrawRectangle(0, 0, (int)sw, (int)sh, {6, 9, 20, 240});
                 texto("Altar de almas", W / 2, 30, 28, ORO);
                 texto(TextFormat("Tienes %d almas. Las mejoras son permanentes.", al.almas), W / 2, 66, 14, CREMA);
-                for (int k = 0; k < 5; k++) {
+                for (int k = 0; k < 6; k++) {
                     int precio = (al.nivel[k] + 1) * 20;
                     bool tope = al.nivel[k] >= 5;
                     const char *t = tope ? TextFormat("%s (máximo)", nombres[k])
                                          : TextFormat("%s, nivel %d: %d almas", nombres[k], al.nivel[k], precio);
-                    if (boton(W / 2 - 190, 86 + k * 46, 380, 40, t, !tope && al.almas >= precio, false)) {
+                    if (boton(W / 2 - 190, 84 + k * 41, 380, 36, t, !tope && al.almas >= precio, false)) {
                         al.almas -= precio;
                         al.nivel[k]++;
                         guardarAlmas();
@@ -1629,26 +1946,58 @@ int main() {
                 }
                 if (boton(W / 2 - 150, 330, 300, 42, "Volver", true, false)) capa = 0;
             } else if (capa == 6) {
-                DrawRectangle(0, 0, (int)sw, (int)sh, {6, 9, 20, 235});
-                texto("Mochila", W / 2, 22, 24, ORO);
-                float ancho = (W - 40) / 4;
-                for (int k = 0; k < (int)mochila.size() && k < 24; k++)
-                    if (boton(14 + (k % 4) * (ancho + 4), 42 + (k / 4) * 40, ancho, 36, NOMBRE[mochila[k]], true, k == elegido))
-                        elegido = k;
-                if (mochila.empty()) texto("Tu mochila está vacía", W / 2, 140, 15, CREMA);
-                texto(TextFormat("Arma: %s", NOMBRE[puesto[0]]), W / 2, 296, 13, CREMA);
-                texto(TextFormat("%s  /  %s  /  %s", puesto[1] >= 0 ? NOMBRE[puesto[1]] : "sin casco",
-                                 puesto[2] >= 0 ? NOMBRE[puesto[2]] : "sin pecho",
-                                 puesto[3] >= 0 ? NOMBRE[puesto[3]] : "sin escudo"), W / 2, 316, 13, CREMA);
-                bool hay = elegido >= 0 && elegido < (int)mochila.size();
-                if (boton(W / 2 - 185, 336, 180, 40, "Equipar", hay, false)) {
-                    int nuevo = mochila[elegido], h = Hueco(nuevo), antes = puesto[h];
-                    puesto[h] = nuevo;
-                    if (antes >= 0) mochila[elegido] = antes;
-                    else { mochila.erase(mochila.begin() + elegido); elegido = -1; }
-                    golpe = golpeArma[Arma(puesto[0])];
+                DrawRectangle(0, 0, (int)sw, (int)sh, {8, 11, 22, 244});
+                int defensa = (puesto[1] >= 0 ? puesto[1] % 2 + 1 : 0) + (puesto[2] >= 0 ? puesto[2] % 2 + 1 : 0);
+                float dano = (14 + (puesto[0] % 2 + 1) * 7 + fuerza) * DANO[Arma(puesto[0])];
+                texto("Inventario", 46, 24, 16, CREMA);
+                texto(TextFormat("Daño %d · Armadura %d%%", (int)dano, defensa * 4), W * 0.35f, 24, 15, CREMA);
+                texto(TextFormat("Oro %d · Polvo 0", oro), W * 0.68f, 24, 15, CREMA);
+                if (boton(W - 78, 8, 68, 32, "Cerrar", true, false)) capa = 0;
+                // ranuras puestas: casco, pecho, arma, escudo
+                const int cual[4] = {1, 2, 0, 3}, vacio[4] = {8, 10, 0, 12};
+                for (int k = 0; k < 4; k++) {
+                    float y = 50 + k * 45;
+                    hueco(10, y, 41, puesto[cual[k]], false);
+                    if (puesto[cual[k]] < 0) dibIcono(vacio[k], 15, y + 5, 31, 60);
                 }
-                if (boton(W / 2 + 5, 336, 180, 40, "Cerrar", true, false)) capa = 0;
+                {
+                    Rectangle de = {0, 0, (float)retrato.texture.width, -(float)retrato.texture.height};
+                    DrawTexturePro(retrato.texture, de, {56 * u, 60 * u, 180 * u, 230 * u}, {0, 0}, 0, WHITE);
+                }
+                float gx = W / 2 - 150;
+                for (int k = 0; k < 24; k++) {
+                    int obj = k < (int)mochila.size() ? mochila[k] : -1;
+                    if (hueco(gx + (k % 6) * 44.5f, 50 + (k / 6) * 44.5f, 41, obj, obj >= 0 && k == elegido) && obj >= 0)
+                        elegido = k;
+                }
+                float dx = gx + 6 * 44.5f + 70;
+                if (elegido >= 0 && elegido < (int)mochila.size()) {
+                    int obj = mochila[elegido], h = Hueco(obj);
+                    texto(NOMBRE[obj], dx, 60, 14, obj % 2 ? WHITE : Color{180, 180, 180, 255});
+                    dibIcono(obj, dx - 24, 76, 48, 255);
+                    if (h == 0) texto(TextFormat("Daño %d", (int)((14 + (obj % 2 + 1) * 7 + fuerza) * DANO[Arma(obj)])), dx, 140, 14, CREMA);
+                    else if (h == 3) texto(TextFormat("Bloquea %d%%", (int)(NIEGA[obj % 2] * 100)), dx, 140, 14, CREMA);
+                    else texto(TextFormat("Armadura +%d%%", (obj % 2 + 1) * 4), dx, 140, 14, CREMA);
+                    if (boton(dx - 55, 160, 110, 36, "Equipar", true, false)) {
+                        int antes = puesto[h];
+                        puesto[h] = obj;
+                        if (antes >= 0) mochila[elegido] = antes;
+                        else { mochila.erase(mochila.begin() + elegido); elegido = -1; }
+                        claveGolpe = -9;
+                    }
+                } else texto("Toca un objeto para verlo.", dx, 60, 12, CREMA);
+                texto("Barra rápida:", 52, 359, 12, CREMA);
+                {
+                    int visto = 0;
+                    for (int k = 0; k < 6; k++) {
+                        int obj = k == 0 ? puesto[0] : -1;
+                        for (size_t m = 0, v = 0; k > 0 && m < mochila.size(); m++)
+                            if (Hueco(mochila[m]) == 0 && (int)++v == k) obj = mochila[m];
+                        (void)visto;
+                        hueco(100 + k * 52, 336, 41, obj, k == 0);
+                        if (obj < 0) texto(TextFormat("%d", k + 1), 120 + k * 52, 357, 20, {110, 112, 120, 255});
+                    }
+                }
             } else if (capa == 5) {
                 const char *frases[8] = {
                     "¿Qué se te ofrece hoy, huesitos?",
@@ -1659,40 +2008,96 @@ int main() {
                     "Ese caballo no está en venta. Es mi contador.",
                     "¡Vendido! No acepto devoluciones.",
                     "Eso no alcanza, huesitos. ¿Buscaste entre tus costillas?"};
-                DrawRectangle(0, 0, (int)sw, (int)sh, {6, 9, 20, 228});
-                texto("El gato mercader", W / 2, 30, 26, ORO);
-                letras += GetFrameTime() * 26;   // se escribe letra a letra
+                float ancho = W / 2;
+                DrawRectangle(0, 0, (int)(ancho * u), (int)sh, {11, 15, 28, 250});
+                DrawRectangle((int)(ancho * u), 0, (int)(2 * u), (int)sh, ORO);
+                texto("El gato mercader", ancho / 2, 36, 28, ORO);
+                DrawRectangle((int)(8 * u), (int)(60 * u), (int)((ancho - 16) * u), (int)u, {92, 82, 66, 255});
+                Rectangle globo = {8 * u, 68 * u, (ancho - 16) * u, 38 * u};
+                DrawRectangleRounded(globo, 0.4f, 6, {18, 26, 46, 255});
+                DrawRectangleRoundedLinesEx(globo, 0.4f, 6, 1.5f * u, ORO);
+                letras += GetFrameTime() * 26;
                 {
                     const char *f = frases[frase];
                     int total = (int)strlen(f), n = (int)letras < total ? (int)letras : total;
-                    while (n < total && (f[n] & 0xC0) == 0x80) n++;   // no partir acentos
+                    while (n < total && (f[n] & 0xC0) == 0x80) n++;
                     std::string parte(f, n);
-                    texto(parte.c_str(), W / 2, 72, 15, CREMA);
+                    float tam = total > 52 ? 10.5f : 13;
+                    texto(parte.c_str(), ancho / 2, 87, tam, CREMA);
                 }
-                texto(TextFormat("Oro: %d", oro), W / 2, 110, 18, AMARILLO);
-                if (boton(W / 2 - 245, 132, 240, 46, "Poción - 20", true, false)) {
-                    if (oro >= 20) { oro -= 20; pociones++; frase = 6; }
-                    else frase = 7;
+                texto(TextFormat("Oro: %d", oro), ancho / 2, 122, 18, AMARILLO);
+                float paso = (ancho - 16) / 6;
+                auto ficha = [&](int col, int fila, int icn, int precio, bool activo) {
+                    float x = 8 + col * paso, y = 139 + fila * 67;
+                    Rectangle q = {x * u, y * u, (paso - 5) * u, 62 * u};
+                    DrawRectangleRounded(q, 0.15f, 4, {12, 17, 30, 255});
+                    DrawRectangleRoundedLinesEx(q, 0.15f, 4, u, activo ? ORO : Color{92, 82, 66, 255});
+                    dibIcono(icn, x + (paso - 5) / 2 - 17, y + 5, 34, activo ? 255 : 100);
+                    texto(TextFormat("%d", precio), x + (paso - 5) / 2, y + 50, 12, activo ? AMARILLO : Color{150, 90, 80, 255});
+                    return activo && toco && CheckCollisionPointRec(donde, {x, y, paso - 5, 62});
+                };
+                auto pagar = [&](int precio) {
                     letras = 0;
+                    if (oro < precio) { frase = 7; return false; }
+                    oro -= precio;
+                    frase = 6;
+                    return true;
+                };
+                if (ficha(0, 0, 17, 20, true) && pagar(20)) pociones++;
+                ficha(1, 0, 18, 40, false);
+                if (ficha(2, 0, 19, 15, true) && pagar(15)) cervezas++;
+                ficha(3, 0, 9, 250, false);
+                ficha(4, 0, 11, 350, false);
+                ficha(5, 0, 20, 5000, false);
+                for (int k = 0; k < 3; k++) {
+                    if (surtido[k] < 0) continue;
+                    int precio = Hueco(surtido[k]) == 0 ? 70 : 40;
+                    if (ficha(k, 1, surtido[k], precio, true) && mochila.size() < 24 && pagar(precio)) {
+                        mochila.push_back(surtido[k]);
+                        surtido[k] = -1;
+                    }
                 }
-                boton(W / 2 + 5, 132, 240, 46, "Polvo de mejora - 40", false, false);
-                boton(W / 2 - 245, 186, 240, 46, "Cerveza de cripta - 15", false, false);
-                boton(W / 2 + 5, 186, 240, 46, "Caballo - 5000", false, false);
-                texto(TextFormat("Tienes %d pociones", pociones), W / 2, 254, 13, CREMA);
-                if (boton(W / 2 - 185, 290, 180, 42, "Chisme", true, false)) { frase = GetRandomValue(0, 5); letras = 0; }
-                if (boton(W / 2 + 5, 290, 180, 42, "Adiós, michi", true, false)) capa = 0;
+                float tercio = (ancho - 16) / 3;
+                int costo = 25 + renovadas * 15;
+                if (boton(8, 274, tercio - 5, 30, TextFormat("Renovar (%d)", costo), true, false) && pagar(costo)) {
+                    renovadas++;
+                    for (int k = 0; k < 3; k++) surtido[k] = GetRandomValue(0, 13);
+                }
+                if (boton(8 + tercio, 274, tercio - 5, 30, "Chisme", true, false)) { frase = GetRandomValue(0, 5); letras = 0; }
+                if (boton(8 + 2 * tercio, 274, tercio - 5, 30, "Adiós, michi", true, false)) capa = 0;
+                texto(TextFormat("Pociones %d · Cervezas %d", pociones, cervezas), ancho / 2, 326, 12, CREMA);
             } else if (capa == 4) {
-                DrawRectangle(0, 0, (int)sw, (int)sh, {6, 9, 20, 222});
-                texto(TextFormat("Nivel %d", nivel), W / 2, 70, 34, ORO);
-                texto("Elige una mejora.", W / 2, 112, 15, CREMA);
-                int elegida = 0;
-                if (boton(x, 140, 300, 44, "Fuerza: +5 de daño", true, false)) elegida = 1;
-                if (boton(x, 192, 300, 44, "Vitalidad: +25 de vida", true, false)) elegida = 2;
-                if (boton(x, 244, 300, 44, "Movimiento: +6%", true, false)) elegida = 3;
-                if (elegida == 1) fuerza += 5;
-                if (elegida == 2) { vidaMax += 25; vida = vidaMax; }
-                if (elegida == 3) mov++;
-                if (elegida) { pendientes--; capa = 0; toco = false; }
+                DrawRectangle(0, 0, (int)sw, (int)sh, {8, 11, 22, 238});
+                texto(TextFormat("¡Nivel %d!", nivel), W / 2, 36, 28, ORO);
+                texto("Elige una mejora.", W / 2, 72, 12, CREMA);
+                const char *titulo[4] = {"Fuerza", "Vitalidad", "Movimiento", "Alquimia"};
+                const char *detalle[4] = {"+%d de daño", "+%d de vida", "+%d de velocidad", "+%d poción"};
+                const int base_[4] = {3, 20, 1, 1}, dibujo[4] = {14, 15, 16, 17};
+                int elegida = -1;
+                for (int k = 0; k < 3; k++) {
+                    float x = W / 2 - 215 + k * 147, y = 85;
+                    int m = rareza[k], t = cartas[k];
+                    Color c = m == 3 ? Color{192, 96, 255, 255} : m == 2 ? Color{64, 168, 255, 255} : Color{200, 200, 200, 255};
+                    Rectangle q = {x * u, y * u, 136 * u, 168 * u};
+                    DrawRectangleRoundedLinesEx(q, 0.14f, 6, 7 * u, {c.r, c.g, c.b, 60});   // resplandor
+                    DrawRectangleRounded(q, 0.14f, 6, {16, 21, 44, 255});
+                    DrawRectangleRoundedLinesEx(q, 0.14f, 6, 2.5f * u, c);
+                    texto(m == 3 ? "ÉPICO" : m == 2 ? "RARO" : "COMÚN", x + 68, y + 46, 11, c);
+                    dibIcono(dibujo[t], x + 47, y + 58, 42, 255);
+                    texto(titulo[t], x + 68, y + 108, 13, WHITE);
+                    texto(TextFormat(detalle[t], base_[t] * m), x + 68, y + 124, 12, WHITE);
+                    if (toco && CheckCollisionPointRec(donde, {x, y, 136, 168})) elegida = k;
+                }
+                if (elegida >= 0) {
+                    int t = cartas[elegida], v = base_[t] * rareza[elegida];
+                    if (t == 0) fuerza += v;
+                    if (t == 1) { vidaMax += v; vida = vidaMax; }
+                    if (t == 2) mov += v;
+                    if (t == 3) pociones += v;
+                    pendientes--;
+                    capa = 0;
+                    toco = false;
+                }
             } else if (capa == 3) {
                 DrawRectangle(0, 0, (int)sw, (int)sh, {24, 2, 4, 205});
                 texto("GAME OVER", W / 2, 110, 46, {210, 50, 45, 255});
@@ -1785,11 +2190,18 @@ int main() {
                 if (std::hypot(a, b) > 73) continue;
                 DrawCircleV({c.x + a * esc * u, c.y + b * esc * u}, 3.5f * esc * u, {255, 56, 48, 255});
             }
+            {   // estrella: el porton en el cementerio, el altar en el valle
+                float ox = zona == 0 ? cemX + 21 : 0, oz = zona == 0 ? cemZ : -108;
+                float dx = (ox - pj.x) * E, dz = (oz - pj.z) * E;
+                float a = dx * gc - dz * gs, b = dx * gs + dz * gc, d = std::hypot(a, b);
+                if (d > 66) { a *= 66 / d; b *= 66 / d; }
+                texto("*", (c.x + a * esc * u) / u, (c.y + b * esc * u) / u + 3, 22, AMARILLO);
+            }
             float k = esc * u;
             DrawTriangle({c.x, c.y - 9 * k}, {c.x - 6 * k, c.y + 7 * k}, {c.x + 6 * k, c.y + 7 * k}, WHITE);
         }
         {   // barra de experiencia con el nivel
-            float cx = W / 2 - 60, y = 378, ancho = 240;
+            float cx = W / 2, y = 325, ancho = 312;
             float parte = Clamp(xp / (30.0f + nivel * 30), 0, 1);
             DrawRectangleRounded({(cx - ancho / 2) * u, y * u, ancho * u, 6 * u}, 1, 6, {10, 12, 24, 200});
             if (parte > 0) DrawRectangleRounded({(cx - ancho / 2) * u, y * u, ancho * parte * u, 6 * u}, 1, 6, ORO);
@@ -1798,13 +2210,74 @@ int main() {
             texto(TextFormat("%d", nivel), cx, y + 1, 13, CREMA);
         }
         texto(TextFormat("Oro: %d", oro), 75, 192, 14, AMARILLO);
+        if (llave) texto("Llave", 75, 210, 14, AMARILLO);
+        if (capa == 0) {
+            texto("Bosque encantado: derrota enemigos hasta conseguir la llave", W / 2, 56, 14, CREMA);
+            // mira en el centro de la pantalla
+            Vector2 c = {sw / 2, sh / 2};
+            DrawRing(c, 6.5f * u, 8 * u, 0, 360, 32, WHITE);
+            DrawCircleV(c, 1.8f * u, WHITE);
+            for (int k = 0; k < 4; k++) {
+                float dx = k == 0 ? 1.0f : k == 1 ? -1.0f : 0.0f, dy = k == 2 ? 1.0f : k == 3 ? -1.0f : 0.0f;
+                DrawLineEx({c.x + dx * 8 * u, c.y + dy * 8 * u}, {c.x + dx * 13 * u, c.y + dy * 13 * u}, 2 * u, WHITE);
+            }
+            if (!primera) {   // nombre sobre el personaje
+                Vector3 alto = {pj.x, pj.y + 2.25f, pj.z};
+                if (Vector3DotProduct(Vector3Subtract(alto, cam.position), Vector3Subtract(cam.target, cam.position)) > 0) {
+                    Vector2 p = GetWorldToScreen(alto, cam);
+                    if (p.y / u > 70) {
+                        DrawRectangleRounded({p.x - 32 * u, p.y - 10 * u, 64 * u, 20 * u}, 0.6f, 4, {7, 11, 28, 150});
+                        texto("Jugador", p.x / u, p.y / u, 12, AMARILLO);
+                    }
+                }
+            }
+        }
         cartel -= GetFrameTime();
-        if (cartel > 0) texto(aviso2, W / 2, 84, 16, AMARILLO);
-        if (zona == 1 && capa == 0 && std::hypot(pj.x + 9.6f, pj.z + 3.7f) < 3.5f)
-            boton(W / 2 - 105, 300, 210, 44, "Hablar con el gato", true, false);
+        if (cartel > 0) texto(aviso2, W / 2, 80, 16, AMARILLO);
+        {   // botones flotantes sobre el objeto, como las etiquetas del original
+            marcaGato = marcaTronco = marcaPie = {0, 0, 0, 0};
+            auto etiqueta = [&](Vector3 sitio, const char *t, float subir) {
+                Vector3 hacia = Vector3Subtract(sitio, cam.position);
+                if (Vector3DotProduct(hacia, Vector3Subtract(cam.target, cam.position)) <= 0) return Rectangle{0, 0, 0, 0};
+                Vector2 p = GetWorldToScreen(sitio, cam);
+                float ancho = MeasureTextEx(letra, t, 15 * u, 0).x / u + 26;
+                float x = Clamp(p.x / u - ancho / 2, 6, W - ancho - 6), y = Clamp(p.y / u - 36 - subir, 50, 300);
+                boton(x, y, ancho, 34, t, true, false);
+                return Rectangle{x * u, y * u, ancho * u, 34 * u};
+            };
+            if (zona == 1 && capa == 0) {
+                if (!sentado && std::hypot(pj.x + 9.6f, pj.z + 3.7f) < 3.5f)
+                    marcaGato = etiqueta({-9.6f, 1.9f, -3.7f}, "Hablar con el gato", 0);
+                bool junto = std::hypot(fmaxf(0, fabsf(pj.x + 8) - 1), pj.z + 2.3f) < 1.3f;
+                if (sentado) {
+                    if (trago <= 0) marcaTronco = etiqueta({pj.x, 2.1f, pj.z}, TextFormat("Beber cerveza (%d)", cervezas), 0);
+                    marcaPie = etiqueta({pj.x, 2.1f, pj.z}, "Levantarse", 40);
+                } else if (junto)
+                    marcaTronco = etiqueta({-8, 0.9f, -2.3f}, "Sentarse en el tronco", 0);
+            }
+            if (capa == 0) {   // barra rapida de 6 huecos
+                for (int h = 0; h < 6; h++) {
+                    int obj = h == 0 ? puesto[0] : -1;
+                    for (size_t m = 0, v = 0; h > 0 && m < mochila.size(); m++)
+                        if (Hueco(mochila[m]) == 0 && (int)++v == h) obj = mochila[m];
+                    hueco(W / 2 - 153 + h * 51, 339, 46, obj, h == 0);
+                }
+            }
+        }
         guardado -= GetFrameTime();
-        if (guardado > 0) texto("Partida guardada", W / 2, 60, 15, AMARILLO);
-        if (pendientes > 0 && capa == 0 && atk <= 0) { capa = 4; apretado = false; }
+        if (guardado > 0) texto("Partida guardada", W / 2, 102, 15, AMARILLO);
+        if (pendientes > 0 && capa == 0 && atk <= 0) {
+            capa = 4;
+            apretado = false;
+            int fuera = GetRandomValue(0, 3), n = 0;
+            for (int t = 0; t < 4; t++)
+                if (t != fuera) cartas[n++] = t;
+            std::swap(cartas[0], cartas[GetRandomValue(0, 2)]);
+            for (int k = 0; k < 3; k++) {
+                int q = GetRandomValue(0, 99);
+                rareza[k] = q < 8 ? 3 : q < 30 ? 2 : 1;
+            }
+        }
         if (aj.fps) DrawFPS(40, GetScreenHeight() - 40);
         capas();
         EndDrawing();
@@ -1814,7 +2287,9 @@ int main() {
     UnloadRenderTexture(lienzoMenu);
     UnloadMusicStream(musicaMenu);
     UnloadSound(golpeSuelo);
+    UnloadRenderTexture(retrato);
     UnloadFont(letra);
+    for (Sound &x : son) UnloadSound(x);
     UnloadSound(tajo);
     UnloadSound(voltereta);
     if (mp3) {
